@@ -1,0 +1,463 @@
+{
+  "schema_version": 1,
+  "reference_size": [
+    2560,
+    1440
+  ],
+  "features": {
+    "main_toolbar": {
+      "file": "01_main_interface.png",
+      "crop": [
+        0.65,
+        0.002,
+        0.838,
+        0.07
+      ],
+      "roi": [
+        0.635,
+        0.0,
+        0.86,
+        0.09
+      ],
+      "threshold": 0.85,
+      "edge_threshold": 0.5
+    },
+    "main_menu": {
+      "file": "01_main_interface.png",
+      "crop": [
+        0.946,
+        0.0,
+        0.994,
+        0.075
+      ],
+      "roi": [
+        0.93,
+        0.0,
+        1.0,
+        0.095
+      ],
+      "threshold": 0.82,
+      "edge_threshold": 0.48
+    },
+    "dungeon": {
+      "file": "副本按钮.png",
+      "scale": 1.25,
+      "roi": [
+        0.72,
+        0.31,
+        0.9,
+        0.59
+      ],
+      "threshold": 0.85,
+      "text": "^副本$"
+    },
+    "qiangu": {
+      "file": "千蛊迷阵.png",
+      "scale": 1.15,
+      "roi": [
+        0.46,
+        0.17,
+        0.7,
+        0.64
+      ],
+      "threshold": 0.84,
+      "text": "千[蛊蠱盘盤]迷阵"
+    },
+    "qiangu_card": {
+      "file": "千蛊迷阵_完整.png",
+      "crop": [
+        0.05,
+        0.0,
+        0.32,
+        0.35
+      ],
+      "scale": 1.86,
+      "roi": [
+        0.4,
+        0.17,
+        0.9,
+        0.86
+      ],
+      "threshold": 0.82
+    },
+    "wuling": {
+      "file": "副本按钮1.png",
+      "scale": 1.25,
+      "roi": [
+        0.4,
+        0.76,
+        0.58,
+        0.98
+      ],
+      "threshold": 0.85,
+      "text": "巫[陵凌]"
+    },
+    "quick_locate": {
+      "file": "快速定位标题.png",
+      "scale": 1.0,
+      "roi": [
+        0.27,
+        0.72,
+        0.65,
+        0.85
+      ],
+      "threshold": 0.78,
+      "text": "快速定位"
+    },
+    "team_first": {
+      "file": "团队标签.png",
+      "scale": 1.0,
+      "roi": [
+        0.28,
+        0.83,
+        0.75,
+        0.925
+      ],
+      "threshold": 0.84,
+      "text": "^团队$"
+    },
+    "start": {
+      "file": "开始按钮.png",
+      "scale": 1.25,
+      "roi": [
+        0.79,
+        0.81,
+        0.995,
+        0.98
+      ],
+      "threshold": 0.86,
+      "text": "^开始$"
+    },
+    "ready": {
+      "file": "就位按钮.png",
+      "scale": 1.25,
+      "roi": [
+        0.73,
+        0.69,
+        0.89,
+        0.92
+      ],
+      "threshold": 0.86,
+      "text": "^就位$"
+    },
+    "ready_done": {
+      "file": "就位按钮点击成功.png",
+      "scale": 1.25,
+      "roi": [
+        0.73,
+        0.69,
+        0.89,
+        0.92
+      ],
+      "threshold": 0.86,
+      "text": "已就位"
+    },
+    "instance_objective": {
+      "file": "10_instance_center.png",
+      "crop": [
+        0.762,
+        0.021,
+        0.823,
+        0.045
+      ],
+      "roi": [
+        0.66,
+        0.005,
+        0.86,
+        0.08
+      ],
+      "threshold": 0.8,
+      "text": "击败|擊敗"
+    },
+    "scene_hud": {
+      "file": "10_instance_center.png",
+      "crop": [
+        0.942,
+        0.812,
+        0.995,
+        0.84
+      ],
+      "roi": [
+        0.9,
+        0.76,
+        1.0,
+        0.88
+      ],
+      "threshold": 0.8,
+      "text": "跳跃"
+    },
+    "battle_clock": {
+      "file": "战斗计时.png",
+      "scale": 1.0,
+      "roi": [
+        0.83,
+        0.0,
+        0.95,
+        0.075
+      ],
+      "threshold": 0.82,
+      "text": "战斗计时"
+    },
+    "finish_objective": {
+      "file": "11_restart_screen.png",
+      "crop": [
+        0.706,
+        0.02,
+        0.746,
+        0.045
+      ],
+      "roi": [
+        0.66,
+        0.0,
+        0.84,
+        0.07
+      ],
+      "threshold": 0.72,
+      "text": "开启宝箱"
+    },
+    "restart": {
+      "file": "restart_button.png",
+      "scale": 1.0,
+      "roi": [
+        0.65,
+        0.13,
+        0.89,
+        0.27
+      ],
+      "threshold": 0.86
+    },
+    "restart_confirm": {
+      "file": "确定重新挑战.png",
+      "scale": 1.25,
+      "roi": [
+        0.81,
+        0.32,
+        0.985,
+        0.66
+      ],
+      "threshold": 0.86,
+      "text": "^确认$"
+    },
+    "restart_question": {
+      "file": "12_restart_confirm.png",
+      "crop": [
+        0.339,
+        0.466,
+        0.63,
+        0.505
+      ],
+      "roi": [
+        0.3,
+        0.43,
+        0.67,
+        0.54
+      ],
+      "threshold": 0.85,
+      "text": "副本已通关|重新开始挑战"
+    },
+    "revive": {
+      "file": "确认复活按钮.png",
+      "scale": 1.25,
+      "roi": [
+        0.49,
+        0.57,
+        0.75,
+        0.69
+      ],
+      "threshold": 0.86,
+      "text": "^确定$"
+    },
+    "revive_question": {
+      "file": "倒地.png",
+      "crop": [
+        0.407,
+        0.507,
+        0.54,
+        0.54
+      ],
+      "roi": [
+        0.36,
+        0.47,
+        0.59,
+        0.56
+      ],
+      "threshold": 0.85,
+      "text": "是否原地再起"
+    },
+    "leave": {
+      "file": "离开副本图标_PC.png",
+      "scale": 1.0,
+      "roi": [
+        0.65,
+        0.13,
+        0.83,
+        0.27
+      ],
+      "threshold": 0.84
+    },
+    "leave_question": {
+      "file": "离开副本提示.png",
+      "crop": [
+        0.28,
+        0.48,
+        0.72,
+        0.57
+      ],
+      "scale": 1.3333333333,
+      "roi": [
+        0.28,
+        0.38,
+        0.75,
+        0.58
+      ],
+      "threshold": 0.83,
+      "text": "离开副本.*关闭副本"
+    },
+    "leave_confirm": {
+      "file": "确认离开按钮.png",
+      "crop": [
+        0.1,
+        0.05,
+        0.97,
+        0.92
+      ],
+      "scale": 1.3333333333,
+      "roi": [
+        0.79,
+        0.32,
+        0.99,
+        0.66
+      ],
+      "threshold": 0.86,
+      "text": "^确认$"
+    },
+    "boss_bar_left": {
+      "file": "锁定血条.png",
+      "crop": [
+        0.075,
+        0.45,
+        0.155,
+        0.64
+      ],
+      "scale": 1.3333333333,
+      "roi": [
+        0.18,
+        0.0,
+        0.65,
+        0.13
+      ],
+      "threshold": 0.74
+    },
+    "boss_bar_right": {
+      "file": "锁定血条.png",
+      "crop": [
+        0.875,
+        0.48,
+        0.915,
+        0.624
+      ],
+      "scale": 1.3333333333,
+      "roi": [
+        0.45,
+        0.0,
+        0.82,
+        0.13
+      ],
+      "threshold": 0.72
+    },
+    "boss_lock": {
+      "file": "锁定血条.png",
+      "crop": [
+        0.109,
+        0.648,
+        0.136,
+        0.848
+      ],
+      "scale": 1.3333333333,
+      "roi": [
+        0.18,
+        0.025,
+        0.66,
+        0.16
+      ],
+      "threshold": 0.72
+    },
+    "boss_percentage": {
+      "file": "锁定血条.png",
+      "crop": [
+        0.77,
+        0.2,
+        0.89,
+        0.48
+      ],
+      "scale": 1.3333333333,
+      "roi": [
+        0.58,
+        0.005,
+        0.78,
+        0.095
+      ],
+      "threshold": 0.8,
+      "text": "\\d{1,3}(?:[.,]\\d+)?\\s*[%％]"
+    },
+    "skill_tooltip": {
+      "file": "技能说明标签.png",
+      "scale": 1.3333333333,
+      "roi": [
+        0.3,
+        0.13,
+        0.75,
+        0.42
+      ],
+      "threshold": 0.86
+    },
+    "revive_choice": {
+      "file": "再起方式提示.png",
+      "scale": 1.3333333333333333,
+      "roi": [
+        0.74,
+        0.85,
+        0.96,
+        0.94
+      ],
+      "threshold": 0.78,
+      "text": "选择您的再起方式"
+    },
+    "revive_protection": {
+      "file": "再起保护提示.png",
+      "scale": 1.3333333333333333,
+      "roi": [
+        0.4,
+        0.73,
+        0.6,
+        0.82
+      ],
+      "threshold": 0.78,
+      "text": "再起保护"
+    },
+    "revive_ground": {
+      "file": "原地再起选项.png",
+      "scale": 1.3333333333333333,
+      "roi": [
+        0.73,
+        0.67,
+        0.85,
+        0.85
+      ],
+      "threshold": 0.78,
+      "text": "^原地再起$"
+    },
+    "revive_protection_bright": {
+      "file": "再起保护提示_明.png",
+      "scale": 1.3333333333333333,
+      "roi": [
+        0.4,
+        0.73,
+        0.6,
+        0.82
+      ],
+      "threshold": 0.78,
+      "text": "再起保护"
+    }
+  }
+}

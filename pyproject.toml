@@ -1,0 +1,14 @@
+[project]
+name = "ok-nsh"
+version = "0.1.0"
+description = "逆水寒手游桌面版专用 ok-script 自动化程序"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[project.optional-dependencies]
+# ok-script 3 通过 ok-pyside-minimal 提供 Qt 桌面界面
+qt = [
+    "ok-script[adb,default,ocr,qt]==3.0.0b3",
+    "openvino",
+    "opencv-python",
+]

@@ -1,0 +1,111 @@
+name: Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选版本号（默认 v0.1.0-dev）'
+        required: false
+        default: 'v0.1.0-dev'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    env:
+      PYTHONIOENCODING: 'UTF-8'
+      PYTHONLEGACYWINDOWSSTDIO: 'utf-8'
+
+    strategy:
+      matrix:
+        python-version: ['3.12']
+
+    steps:
+      - name: Configure git
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+
+      - uses: actions/checkout@v6
+        with:
+          lfs: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Resolve build tag
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $tag = '${{ github.event.inputs.tag }}'
+            if (-not $tag) { $tag = 'v0.1.0-dev' }
+          }
+          $appVersion = $tag -replace '^v', ''
+          "BUILD_TAG=$tag" >> $env:GITHUB_ENV
+          "APP_VERSION=$appVersion" >> $env:GITHUB_ENV
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --index-url https://pypi.org/simple/ --upgrade pip
+          python -m pip install --index-url https://pypi.org/simple/ --no-deps -r requirements.txt
+
+      - name: Inline ok-script framework
+        run: |
+          python -m ok.update.inline_ok_requirements --tag ${{ env.BUILD_TAG }}
+
+      - name: Run offline unit tests
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path ".\tests\*.py" | ForEach-Object {
+            Write-Host "Running tests in $($_.FullName)"
+            python -m unittest $_.FullName
+            if ($LASTEXITCODE -ne 0) {
+              throw "Tests failed in $($_.FullName)"
+            }
+          }
+
+      # 如需同步精简文件（deploy.txt）到独立更新仓库，可配置 OK_UPDATE_TOKEN Secret 并取消下面注释：
+      # - name: Sync update repository
+      #   id: sync
+      #   if: startsWith(github.ref, 'refs/tags/')
+      #   uses: ok-oldking/partial-sync-repo@master
+      #   with:
+      #     repos: |
+      #       https://x-access-token:${{ secrets.OK_UPDATE_TOKEN }}@github.com/YOUR_GITHUB_USER/ok-nsh-update.git
+      #     sync_list: 'deploy.txt'
+      #     tag: ${{ github.ref_name }}
+      #     gitignore_file: '.update_repo_gitignore'
+      #     show_author: true
+
+      - name: Build Windows installer with PyAppify
+        id: build-app
+        uses: ok-oldking/pyappify-action@master
+        with:
+          add_version_name: true
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ok-nsh-${{ env.BUILD_TAG }}
+          path: pyappify_dist/*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          draft: false
+          generate_release_notes: true
+          files: pyappify_dist/*
