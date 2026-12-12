@@ -215,8 +215,63 @@ class CartVisionTests(unittest.TestCase):
         clutter = SimpleNamespace(name="1", x=97)
 
         def read_digits(frame, roi, target_height):
-            self.assertLessEqual(round(roi[2] * frame.shape[1]), 482)
-            return [number]
+            if roi[0] < .2:
+                self.assertLessEqual(round(roi[2] * frame.shape[1]), 482)
+                return [number]
+            return []
 
         self.assertEqual(CartVision(find, read_digits).observe(frame).points, 19454)
         self.assertIsNone(CartVision(find, Mock(return_value=[number, clutter])).observe(frame).points)
+
+    def test_missing_bar_edges_falls_back_to_centered_glyphs(self):
+        frame = SimpleNamespace(shape=(1440, 2560, 3))
+        features = {
+            "cart_points_label": SimpleNamespace(x=253, y=405, width=113, height=48),
+            "cart_target_name": SimpleNamespace(x=1220, y=108),
+            "cart_target_first_glyph": SimpleNamespace(x=1220, y=108),
+        }
+        vision = CartVision(lambda frame, name, *args, **kwargs: features.get(name),
+                            Mock(return_value=[SimpleNamespace(name="18210", x=0)]))
+        self.assertEqual(vision.observe(frame), CartView(in_battle=True, points=18210, target=CART_NAME))
+
+    def test_empty_ocr_with_bar_edge_still_matches_glyphs(self):
+        frame = SimpleNamespace(shape=(1440, 2560, 3))
+        features = {
+            "cart_points_label": SimpleNamespace(x=253, y=405, width=113, height=48),
+            "cart_target_left": SimpleNamespace(y=145, confidence=.9),
+            "cart_target_name_snow": SimpleNamespace(x=1220, y=108),
+            "cart_target_first_glyph_snow": SimpleNamespace(x=1220, y=108),
+        }
+        vision = CartVision(lambda frame, name, *args, **kwargs: features.get(name),
+                            Mock(side_effect=[[SimpleNamespace(name="18210", x=0)], [], []]))
+        self.assertEqual(vision.observe(frame), CartView(in_battle=True, points=18210, target=CART_NAME))
+
+    def test_top_band_fallback_recognizes_shifted_cart_bar_with_misread_first_char(self):
+        frame = SimpleNamespace(shape=(1440, 2560, 3))
+        features = {
+            "cart_points_label": SimpleNamespace(x=253, y=405, width=113, height=48),
+        }
+        top_boxes = [
+            SimpleNamespace(name="敌方稻重车已出发", x=563, width=259),
+            SimpleNamespace(name="79级", x=93, width=78),
+            SimpleNamespace(name="输重车", x=458, width=106),
+            SimpleNamespace(name="81.3%", x=838, width=91),
+        ]
+        vision = CartVision(lambda frame, name, *args, **kwargs: features.get(name),
+                            Mock(side_effect=[[SimpleNamespace(name="4200", x=0)], top_boxes]))
+        self.assertEqual(vision.observe(frame), CartView(in_battle=True, points=4200, target=CART_NAME))
+
+
+class CartSlowFrameTests(unittest.TestCase):
+    def test_slow_frame_does_not_tab_away_after_first_cart_frame(self):
+        backend = Backend([FREE, CART, FREE, CART, CART, CartView(respawning=True)])
+        orig_observe = backend.observe
+
+        def slow_observe():
+            backend.time += .85
+            return orig_observe()
+
+        backend.observe = slow_observe
+        result = run_cart_attack(backend, 20000)
+        self.assertEqual(result.reason, "respawn")
+        self.assertEqual([kind for kind, _ in backend.events], ["tab", "down", "up"])

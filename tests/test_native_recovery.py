@@ -239,6 +239,22 @@ class FarmRecoveryTests(unittest.TestCase):
         self.assertIs(self.backend.lock_target(1),main)
         self.task.send_key_down.assert_not_called();self.task.send_key.assert_not_called()
 
+    def test_single_capture_drop_during_search_retries_inline_without_recovery_abort(self):
+        locked = Observation(frozenset({'instance'}), {}, boss_health=81.6)
+        self.backend._observe_once = Mock(side_effect=[
+            Observation(frozenset({'instance'}), {}),
+            FarmInterrupted('capture', 'transient drop'),
+            locked,
+        ])
+        self.backend._recovery_wait = Mock()
+        worker = SimpleNamespace(start=Mock(), join=Mock())
+        timer = SimpleNamespace(start=Mock(), cancel=Mock(), join=Mock())
+        with patch('src.automation.task_adapter.threading.Thread', return_value=worker), \
+                patch('src.automation.task_adapter.threading.Timer', return_value=timer):
+            self.assertIs(self.backend.lock_target(5), locked)
+        self.backend.recovery.wait.assert_not_called()
+        self.task.send_key_down.assert_called_once_with('w')
+
     def test_leaving_instance_during_search_releases_w_and_stops_worker(self):
         main=Observation(frozenset({'main'}),{})
         self.backend._observe_once=Mock(side_effect=[Observation(frozenset({'instance'}),{}),main,main])

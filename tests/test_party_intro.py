@@ -59,6 +59,19 @@ class PartyIntroVisionTests(unittest.TestCase):
                 self.assertEqual(observed.page, page)
                 self.assertNotIn("party_intro_dismiss", observed.targets)
 
+    def test_party_scene_falls_back_to_estate_ocr_when_banner_template_is_dimmed(self):
+        scene = read_image(ROOT / "assets/daily_steps/17_party_scene.png").copy()
+        # Simulate a bright party theme overlay washing out the translucent banner template.
+        scene[20:95, 1900:2130] = 255
+        self.assertEqual(self.vision.observe(scene).page, "unknown")
+        def fake_ocr(pattern, roi):
+            if pattern == r"^他人庄园$":
+                return Target(1920, 30, 180, 50, 0.99, text="他人庄园")
+            return None
+        observed = self.vision.observe(scene, ocr=fake_ocr)
+        self.assertEqual(observed.page, "party_scene")
+        self.assertIn("party_exit", observed.targets)
+
 
 class PartyBackend:
     targets = {
@@ -154,3 +167,27 @@ class PartyIntroFlowTests(unittest.TestCase):
         self.assertEqual(DailyActivitiesFlow(backend)._party().page, "daily")
         self.assertEqual(backend.clicked, ["party_first", "party_join", "party_intro_dismiss",
                                           "party_exit", "confirm_exit"])
+
+    def test_delayed_exit_confirm_during_retry_clicks_confirm_immediately(self):
+        backend = PartyBackend(intro_returns=False)
+        backend.page = "party_scene"
+        dropped_first_exit = [True]
+        orig_click = backend.click_activity
+        def click_with_drop(key):
+            if key == "party_exit" and dropped_first_exit[0]:
+                dropped_first_exit[0] = False
+                backend.clicked.append(key)
+                return  # First click does not open modal immediately.
+            orig_click(key)
+        backend.click_activity = click_with_drop
+        orig_observe = backend.observe_activity
+        def observe_with_late_confirm():
+            # Modal finally appears once retry begins waiting on party_exit.
+            if not dropped_first_exit[0] and backend.page == "party_scene" and backend.clock >= 2.5:
+                backend.page = "party_exit_confirm"
+            return orig_observe()
+        backend.observe_activity = observe_with_late_confirm
+        settings = DailyActivitiesSettings(state_timeout=1.0, party_ready_seconds=1.0)
+        DailyActivitiesFlow(backend, settings)._party_steps(ActivityObservation("party_scene", {"party_exit": Target(10, 10, 20, 20)}))
+        self.assertEqual(backend.page, "main")
+        self.assertEqual(backend.clicked, ["party_exit", "confirm_exit"])

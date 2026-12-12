@@ -10,7 +10,7 @@ from src.automation.daily_task import OkDailyBackend
 from src.automation.daily_flow import DailyError
 from src.automation.farm_vision import FarmVision
 from src.automation.farm_flow import Observation, Target
-from src.automation.task_adapter import OkFarmBackend
+from src.automation.task_adapter import OkFarmBackend, TEAM_OPTIONS, resolve_team_index
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -101,6 +101,102 @@ class FarmTemplateReuseTests(unittest.TestCase):
                 self.assertEqual(vision.observe(np.zeros((720,1280,3),np.uint8)), result)
                 match.assert_not_called()
 
+    def test_detail_defers_to_ocr_when_available_and_honors_team_index(self):
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        ql_target = Target(490, 570, 100, 26, 0.95)
+        team1 = Target(595, 640, 38, 22, 0.99, text='团队')
+        team2 = Target(675, 640, 38, 22, 0.99, text='团队')
+        for idx, expected in [(0, team1), (1, team2)]:
+            with self.subTest(team_index=idx):
+                vision = FarmVision(ROOT/'assets/nshm_features', ROOT/'assets/nshm_features/farm_vision.json', team_index=idx)
+                def fake_match(gray, name):
+                    return ql_target if name == 'quick_locate' else None
+                def fake_ocr(pattern, roi):
+                    return expected if pattern == '^团队$' else None
+                # Even if pure template matching only saw slot 2, OCR path selects accurately.
+                with patch.object(vision, 'match', side_effect=fake_match), \
+                        patch.object(vision, 'match_team', return_value=team2) as match_team:
+                    obs = vision.observe(frame, ocr=fake_ocr)
+                self.assertEqual(obs.signals, frozenset({'detail'}))
+                self.assertEqual(obs.targets['wuling'].x, expected.x)
+                match_team.assert_not_called()
+
+    def test_match_team_deduplicates_scales_and_selects_second_slot(self):
+        vision = FarmVision(ROOT/'assets/nshm_features', ROOT/'assets/nshm_features/farm_vision.json', team_index=1)
+        frame = np.zeros((720, 1280), np.uint8)
+        tmpl = vision.templates['team_first']
+        # Place two copies of the scaled team label inside team_first ROI [0.28..0.75, 0.83..0.925].
+        import cv2
+        tw = round(tmpl.shape[1] * 720 / vision.reference_height)
+        th = round(tmpl.shape[0] * 720 / vision.reference_height)
+        resized = cv2.resize(tmpl, (tw, th), interpolation=cv2.INTER_AREA)
+        x_slot1, x_slot2, y_slot = 595, 680, 640
+        frame[y_slot:y_slot + th, x_slot1:x_slot1 + tw] = resized
+        frame[y_slot:y_slot + th, x_slot2:x_slot2 + tw] = resized
+        first = vision.match_team(frame, 'team_first', 0)
+        second = vision.match_team(frame, 'team_first', 1)
+        third = vision.match_team(frame, 'team_first', 2)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertIsNone(third)
+        self.assertAlmostEqual(first.x, x_slot1, delta=2)
+        self.assertAlmostEqual(second.x, x_slot2, delta=2)
+
+    def test_match_team_returns_none_for_team2_when_only_one_slot_matches(self):
+        vision = FarmVision(ROOT/'assets/nshm_features', ROOT/'assets/nshm_features/farm_vision.json', team_index=1)
+        frame = np.zeros((720, 1280), np.uint8)
+        tmpl = vision.templates['team_first']
+        import cv2
+        tw = round(tmpl.shape[1] * 720 / vision.reference_height)
+        th = round(tmpl.shape[0] * 720 / vision.reference_height)
+        resized = cv2.resize(tmpl, (tw, th), interpolation=cv2.INTER_AREA)
+        frame[640:640 + th, 680:680 + tw] = resized
+        self.assertIsNone(vision.match_team(frame, 'team_first', 1))
+        self.assertIsNotNone(vision.match_team(frame, 'team_first', 0))
+
+    def test_boss_health_uses_level_ocr_when_left_tip_is_obscured(self):
+        vision = FarmVision(ROOT/'assets/nshm_features', ROOT/'assets/nshm_features/farm_vision.json')
+        frame = np.zeros((1440, 2560, 3), np.uint8)
+        right = Target(1696, 76, 44, 24, 0.91)
+        def fake_match(gray, name):
+            return right if name == 'boss_bar_right' else None
+        def fake_ocr(pattern, roi):
+            if '级' in pattern:
+                return Target(865, 35, 65, 30, 0.99, text='89级')
+            return Target(1610, 35, 90, 30, 0.99, text='81.6%')
+        with patch.object(vision, 'match', side_effect=fake_match):
+            self.assertAlmostEqual(vision.read_boss_health(frame, fake_ocr), 81.6)
+        # Missing level label must still reject the reading.
+        with patch.object(vision, 'match', side_effect=fake_match):
+            self.assertIsNone(vision.read_boss_health(frame, lambda p, r: Target(1610, 35, 90, 30, 0.99, text='81.6%') if '级' not in p else None))
+
+    def test_shifted_restart_and_leave_icons_match_within_widened_roi(self):
+        vision = FarmVision(ROOT/'assets/nshm_features', ROOT/'assets/nshm_features/farm_vision.json')
+        frame = np.zeros((1440, 2560), np.uint8)
+        for name, x_pos, y_pos in (('restart', 1550, 245), ('leave', 1475, 255)):
+            tmpl = vision.templates[name]
+            th, tw = tmpl.shape[:2]
+            frame[y_pos:y_pos + th, x_pos:x_pos + tw] = tmpl
+            matched = vision.match(frame, name)
+            self.assertIsNotNone(matched, name)
+            self.assertAlmostEqual(matched.x, x_pos, delta=2)
+
+    def test_restart_white_shape_matches_on_high_contrast_horizon_background(self):
+        vision = FarmVision(ROOT/'assets/nshm_features', ROOT/'assets/nshm_features/farm_vision.json')
+        frame = np.zeros((1440, 2560, 3), np.uint8)
+        # Paint a cyan glowing horizon split behind the restart icon, replacing template backdrop.
+        frame[280:360, :] = (160, 150, 20)
+        tmpl = vision.color_templates['restart']
+        th, tw = tmpl.shape[:2]
+        white = (tmpl[:, :, 0] >= 215) & (tmpl[:, :, 1] >= 215) & (tmpl[:, :, 2] >= 215)
+        x_pos, y_pos = 1640, 245
+        patch = frame[y_pos:y_pos + th, x_pos:x_pos + tw]
+        patch[white] = 255
+        matched = vision.match_white_shape(frame, 'restart')
+        self.assertIsNotNone(matched)
+        self.assertAlmostEqual(matched.x, x_pos, delta=2)
+        self.assertAlmostEqual(matched.y, y_pos, delta=2)
+
 class FarmOcrReuseTests(unittest.TestCase):
     def setUp(self):
         from ok.feature.Box import find_boxes_by_name, sort_boxes
@@ -123,6 +219,21 @@ class FarmOcrReuseTests(unittest.TestCase):
         self.task.ocr.side_effect=lambda **kw:sort_boxes(find_boxes_by_name(
             [box('团队', .99, 80), box('团队', .90, 20), box('其他', 1., 1)],kw['match']))
         self.assertEqual(self.backend._ocr('^团队$', self.roi).x, 20)
+
+    def test_team_choice_selects_second_team_or_none_when_missing(self):
+        from ok.feature.Box import find_boxes_by_name, sort_boxes
+        self.task.config = {'团队选择': '团队2'}
+        self.task.ocr.side_effect = lambda **kw: sort_boxes(find_boxes_by_name(
+            [box('团队', .99, 80), box('团队', .90, 20), box('其他', 1., 1)], kw['match']))
+        self.assertEqual(self.backend._ocr('^团队$', self.roi).x, 80)
+        self.task.ocr.side_effect = lambda **kw: sort_boxes(find_boxes_by_name(
+            [box('团队', .99, 20)], kw['match']))
+        self.assertIsNone(self.backend._ocr('^团队$', self.roi))
+        self.assertEqual(TEAM_OPTIONS, ('团队1', '团队2'))
+        self.assertEqual(resolve_team_index('团队1'), 0)
+        self.assertEqual(resolve_team_index('团队2'), 1)
+        with self.assertRaises(ValueError):
+            resolve_team_index('团队3')
 
     def test_overlapping_rows_keep_original_native_equal_confidence_winner(self):
         import re

@@ -77,6 +77,8 @@ def run_cart_attack(backend: CartBackend, goal: int, *, max_seconds: float | Non
                         holding = backend.refresh_combo_hold()
                         backend.report("正在长按 E 启动连招" if holding else "等待辎重车血条消失", points)
                     else:
+                        # Hold Tab across one slow/missed frame while confirming the first cart detection.
+                        next_tab = max(next_tab, now + max(TAB_INTERVAL, 1.2))
                         backend.report("正在确认辎重车", points)
                 else:
                     cart_frames = 0

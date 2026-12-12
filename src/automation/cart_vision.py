@@ -32,6 +32,14 @@ def _partial_cart_name(name):
     return 2 <= len(name) <= 3 and name.endswith("重车")
 
 
+def _has_target_bar_context(boxes):
+    for box in boxes:
+        text = "".join(unicodedata.normalize("NFKC", box.name).split())
+        if re.fullmatch(r"[0-9]+级", text) or re.fullmatch(r"[0-9]+(?:\.[0-9]+)?%", text):
+            return True
+    return False
+
+
 class CartVision:
     def __init__(self, find, ocr):
         self.find = find
@@ -57,12 +65,14 @@ class CartVision:
         return CartView(in_battle=True, points=points, target=target, selection_uncertain=uncertain)
 
     def _selected_name(self, frame, height):
-        left = self.find(frame, "cart_target_left", .68, .063)
-        right = self.find(frame, "cart_target_right", .72, .063)
+        left = self.find(frame, "cart_target_left", .58, .063)
+        right = self.find(frame, "cart_target_right", .60, .063)
         bar = max((edge for edge in (left, right) if edge is not None),
                   key=lambda edge: edge.confidence, default=None)
         if bar is None:
-            return "", False
+            if any(self._cart_glyphs(frame, None, suffix) for suffix in ("", "_snow")):
+                return CART_NAME, False
+            return self._top_band_target(frame)
         # Only the top selected-target bar authorizes an attack. World-space
         # nameplates and the sidebar are outside this region.
         bar_top = bar.y / height
@@ -70,12 +80,13 @@ class CartVision:
         name = _text(self.ocr(frame, roi, 2880)).translate(SIMPLIFIED_CART)
         if name == CART_NAME or (name and not _partial_cart_name(name)):
             return name, False
-        alternate = self._header_name(frame, bar_top)
+        alternate, boxes = self._header_name(frame, bar_top)
         if alternate == CART_NAME or (alternate and not _partial_cart_name(alternate)):
             return alternate, False
-        # When OCR drops or misreads the first character, require both the
-        # whole name and first glyph to match one observed appearance.
-        if (name or alternate) and any(self._cart_glyphs(frame, bar_top, suffix) for suffix in ("", "_snow")):
+        if _partial_cart_name(alternate) and _has_target_bar_context(boxes):
+            return CART_NAME, False
+        # Fall back to glyph matching even when OCR returns empty under HDR or skill effects.
+        if any(self._cart_glyphs(frame, bar_top, suffix) for suffix in ("", "_snow")):
             return CART_NAME, False
         return "", True
 
@@ -86,13 +97,37 @@ class CartVision:
         boxes = self.ocr(frame, roi, 4320)
         center = [box for box in boxes
                   if .25 * resized_width <= box.x + box.width / 2 <= .75 * resized_width]
-        return _text(center).translate(SIMPLIFIED_CART)
+        return _text(center).translate(SIMPLIFIED_CART), boxes
+
+    def _top_band_target(self, frame):
+        height, width = frame.shape[:2]
+        roi = (.30, .08, .70, .19)
+        crop_width = (roi[2] - roi[0]) * width * max(1., 1440 / height)
+        boxes = self.ocr(frame, roi, 1440)
+        if not boxes:
+            return "", False
+        center = [box for box in boxes
+                  if .35 * crop_width <= box.x + getattr(box, "width", 0) / 2 <= .65 * crop_width]
+        name = _text(center).translate(SIMPLIFIED_CART)
+        has_bar = _has_target_bar_context(boxes)
+        if name == CART_NAME or (_partial_cart_name(name) and has_bar):
+            return CART_NAME, False
+        if has_bar and name:
+            return name, False
+        if has_bar:
+            return "", True
+        return "", False
 
     def _cart_glyphs(self, frame, bar_top, suffix):
         height, width = frame.shape[:2]
-        label = self.find(frame, f"cart_target_name{suffix}", .82, .063, horizontal=.006)
-        if label is None or not .018 <= bar_top - label.y / height <= .033:
+        label = self.find(frame, f"cart_target_name{suffix}", .75, .063, horizontal=.006)
+        if label is None:
             return False
-        glyph = self.find(frame, f"cart_target_first_glyph{suffix}", .80, .063, horizontal=.006)
+        if bar_top is None:
+            if not (.05 <= label.y / height <= .14 and .40 <= label.x / width <= .60):
+                return False
+        elif not .018 <= bar_top - label.y / height <= .033:
+            return False
+        glyph = self.find(frame, f"cart_target_first_glyph{suffix}", .72, .063, horizontal=.006)
         return (glyph is not None and abs(label.x - glyph.x) <= .006 * width
                 and abs(label.y - glyph.y) <= .008 * height)

@@ -219,6 +219,20 @@ class DailyActivityVision:
         match = re.search(r"([0-5])[/／]5", "".join(target.text.split())) if target else None
         return int(match[1]) if match else None
 
+    def _camera_sidebar(self, ocr):
+        if ocr is None:
+            return False
+        hits = sum(
+            self._ocr(ocr, pattern, roi) is not None
+            for pattern, roi in (
+                (r"^环境$", (0., .12, .10, .24)),
+                (r"^滤镜$", (0., .25, .10, .38)),
+                (r"^相机$", (0., .40, .10, .54)),
+                (r"^灯光$", (0., .55, .10, .68)),
+            )
+        )
+        return hits >= 2
+
     def _progress_reward(self, frame, gray, name):
         """Require the correct panel, label, icon and its current golden light."""
         if frame.ndim != 3 or frame.shape[2] not in (3, 4):
@@ -465,9 +479,11 @@ class DailyActivityVision:
             cell = gray[box[1]:box[3], box[0]:box[2]]
             first = self._target((390, 601, 850, 695), frame) if title or (cell.size and cell.std() > 20) else None
             return obs("party_list", party_first=first)
-        if find("party_estate") and find("party_exit"):
-            return obs("party_scene", party_exit=find("party_exit"))
-        if find("camera_move") and find("camera_shutter"):
+        party_exit = find("party_exit")
+        if party_exit and (find("party_estate")
+                           or self._ocr(ocr, r"^他人庄园$", (1860 / 2560, 0., 2170 / 2560, 125 / 1440))):
+            return obs("party_scene", party_exit=party_exit)
+        if (find("camera_move") and find("camera_shutter")) or self._camera_sidebar(ocr):
             return obs("camera")
         if find("town_overview") and find("town_efficiency"):
             claim = native_find("town_claim_prompt", frame) if native_find is not None else None

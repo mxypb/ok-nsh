@@ -25,23 +25,29 @@ def pixel_box(roi, width: int, height: int):
 
 
 class FarmVision:
-    def __init__(self, asset_root: Path, spec_path: Path):
+    def __init__(self, asset_root: Path, spec_path: Path, *, team_index: int = 0):
+        if type(team_index) is not int or team_index < 0:
+            raise ValueError("team_index must be a non-negative integer")
+        self.team_index = team_index
         self.asset_root = asset_root
         self.spec = json.loads(spec_path.read_text(encoding="utf-8"))
         if self.spec["schema_version"] != 1:
             raise ValueError("Unsupported farm vision schema")
         self.reference_width, self.reference_height = self.spec["reference_size"]
         self.templates = {}
+        self.color_templates = {}
         for name, feature in self.spec["features"].items():
             source = read_image(asset_root / feature["file"])
             if "crop" in feature:
                 x1, y1, x2, y2 = pixel_box(feature["crop"], source.shape[1], source.shape[0])
                 source = source[y1:y2, x1:x2]
+            self.color_templates[name] = source
             self.templates[name] = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
         self.last_scores = {}
         self.ocr_queries = {}
         self._scaled = {}
         self._edge_scaled = {}
+        self._shape_scaled = {}
 
     def match_ui_edges(self, gray: np.ndarray, name: str) -> bool:
         """Match translucent HUD outlines across different world backgrounds."""
@@ -95,6 +101,39 @@ class FarmVision:
         self.last_scores[name] = 0.0 if best is None else round(best.confidence, 4)
         return best if best and best.confidence >= feature["threshold"] else None
 
+    def match_white_shape(self, frame: np.ndarray, name: str, threshold: float = 0.86) -> Target | None:
+        """Match near-white HUD icon silhouettes independently of scene background colors."""
+        if frame is None or frame.ndim != 3 or frame.shape[2] < 3 or name not in self.color_templates:
+            return None
+        feature = self.spec["features"][name]
+        height, width = frame.shape[:2]
+        x1, y1, x2, y2 = pixel_box(feature["roi"], width, height)
+        search = cv2.inRange(frame[y1:y2, x1:x2, :3], (215, 215, 215), (255, 255, 255))
+        search = cv2.GaussianBlur(search, (5, 5), 0)
+        source = self.color_templates[name]
+        base_scale = height / self.reference_height * feature.get("scale", 1.0)
+        best = None
+        for factor in (1.0, 0.98, 1.02):
+            scale = base_scale * factor
+            tw, th = max(1, round(source.shape[1] * scale)), max(1, round(source.shape[0] * scale))
+            if tw > search.shape[1] or th > search.shape[0]:
+                continue
+            cache_key = (name, tw, th)
+            if cache_key not in self._shape_scaled:
+                if len(self._shape_scaled) > 100:
+                    self._shape_scaled.clear()
+                scaled = cv2.resize(source, (tw, th), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+                mask = cv2.inRange(scaled, (215, 215, 215), (255, 255, 255))
+                self._shape_scaled[cache_key] = cv2.GaussianBlur(mask, (5, 5), 0)
+            scores = cv2.matchTemplate(search, self._shape_scaled[cache_key], cv2.TM_CCOEFF_NORMED)
+            _, confidence, _, point = cv2.minMaxLoc(scores)
+            if not np.isfinite(confidence):
+                continue
+            if best is None or confidence > best.confidence:
+                best = Target(point[0] + x1, point[1] + y1, tw, th, float(confidence))
+        self.last_scores[name + "_shape"] = 0.0 if best is None else round(best.confidence, 4)
+        return best if best and best.confidence >= threshold else None
+
     def observe(self, frame: np.ndarray, ocr: Callable | None = None) -> Observation:
         context = {}
         result = self._classify(frame, ocr, _context=context)
@@ -112,7 +151,7 @@ class FarmVision:
         if scene_or_hover and "leave" in self.templates:
             if gray is None:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
-            leave = self.match(gray, "leave")
+            leave = self.match(gray, "leave") or self.match_white_shape(frame, "leave", threshold=0.86)
             if leave:
                 targets = dict(result.targets)
                 if "finished" in result.signals:
@@ -137,8 +176,20 @@ class FarmVision:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         anchor = self.match(gray, "boss_bar_left")
         right = self.match(gray, "boss_bar_right")
-        if anchor is None or right is None or right.x - anchor.x < frame.shape[1] * .20 or abs(right.y - anchor.y) > frame.shape[0] * .025:
+        height, width = frame.shape[:2]
+        if right is None:
             return None
+        if anchor is not None:
+            if right.x - anchor.x < width * .20 or abs(right.y - anchor.y) > height * .025:
+                return None
+        else:
+            # Mechanic effects (e.g. glowing blade under the left bar tip) can
+            # wash out boss_bar_left. Confirm the aligned level label instead.
+            level = ocr(r"^\d{1,3}\s*级$", (0.26, 0.005, 0.44, 0.095))
+            if (level is None or level.confidence < .85
+                    or right.x - level.x < width * .20
+                    or not (-height * .01 <= right.y - level.y <= height * .045)):
+                return None
         feature = self.spec["features"]["boss_percentage"]
         target = ocr(feature["text"], feature["roi"])
         if target is None or target.confidence < .85:
@@ -149,7 +200,7 @@ class FarmVision:
         percentage = float(match.group(1).replace(",", "."))
         return percentage if 0 <= percentage <= 100 else None
 
-    def _classify(self, frame: np.ndarray, ocr: Callable | None = None, *, _context=None) -> Observation:
+    def _classify(self, frame: np.ndarray, ocr: Callable | None = None, *, _context=None, _defer_detail: bool = False) -> Observation:
         if frame is None or frame.size == 0:
             return Observation(frozenset(), {})
         context = {} if _context is None else _context
@@ -159,7 +210,7 @@ class FarmVision:
                 raise ValueError(f"Unsupported client ratio: {width}x{height}; expected 16:9")
             context["gray"] = frame if frame.ndim == 2 else cv2.cvtColor(
                 frame, cv2.COLOR_BGRA2GRAY if frame.shape[2] == 4 else cv2.COLOR_BGR2GRAY)
-            context["matches"], context["edges"] = {}, {}
+            context["matches"], context["edges"], context["shapes"] = {}, {}, {}
             self.last_scores, self.ocr_queries = {}, {}
         gray = context["gray"]
         height, width = gray.shape
@@ -175,10 +226,15 @@ class FarmVision:
             if name not in context["edges"]:
                 context["edges"][name] = self.match_ui_edges(gray, name)
             return context["edges"][name]
+
+        def white_shape(name, threshold=0.86):
+            if name not in context["shapes"]:
+                context["shapes"][name] = self.match_white_shape(frame, name, threshold=threshold)
+            return context["shapes"][name]
         if ocr is not None:
             # Most frames can be classified from templates. Avoid running
             # multiple OCR inferences for unrelated buttons on every poll.
-            template_observation = self._classify(frame, _context=context)
+            template_observation = self._classify(frame, _context=context, _defer_detail=True)
             if template_observation.signals:
                 if template_observation.signals & {"instance", "finished"}:
                     if "instance" in template_observation.signals and "revive_protection" in self.templates:
@@ -269,7 +325,7 @@ class FarmVision:
         if ready_text and not done_text:
             return Observation(frozenset({"ready"}), {"ready": ready_text})
 
-        restart = find("restart", False)
+        restart = find("restart", False) or white_shape("restart")
         if restart and (find("finish_objective") or ("battle_clock" in self.templates and find("battle_clock") and find("scene_hud"))):
             return Observation(frozenset({"finished"}), {"restart": restart})
         if find("instance_objective") and find("scene_hud"):
@@ -282,7 +338,21 @@ class FarmVision:
         if "quick_locate" in self.templates:
             wuling = None
             if find("quick_locate"):
-                wuling = text("team_first") if ocr else self.match_leftmost(gray, "team_first")
+                if _defer_detail:
+                    return Observation(frozenset(), {})
+                if ocr:
+                    wuling = text("team_first")
+                    if wuling is None:
+                        # Only fall back to templates when both team slots are
+                        # visibly matched so a missed left slot cannot misclick.
+                        wuling = self.match_team(
+                            gray,
+                            "team_first",
+                            self.team_index,
+                            min_matches=max(2, self.team_index + 1),
+                        )
+                else:
+                    wuling = self.match_team(gray, "team_first", self.team_index)
         else:
             wuling = find("wuling")
         if wuling:
@@ -305,8 +375,10 @@ class FarmVision:
             return Observation(frozenset({"main"}), {})
         return Observation(frozenset(), {})
 
-    def match_leftmost(self, gray: np.ndarray, name: str) -> Target | None:
-        """Find every label instance and choose the leftmost, regardless of score."""
+    def match_team(self, gray: np.ndarray, name: str, team_index: int = 0, *, min_matches: int = 1) -> Target | None:
+        """Find all distinct label instances left-to-right and return the requested slot."""
+        if type(team_index) is not int or team_index < 0:
+            raise ValueError("team_index must be a non-negative integer")
         self.match(gray, name)  # Populate cached template scales.
         feature = self.spec["features"][name]
         height, width = gray.shape[:2]
@@ -326,4 +398,21 @@ class FarmVision:
                     break
                 candidates.append(Target(x + x1, y + y1, tw, th, float(confidence)))
                 scores[max(0, y - th//2):y + th//2 + 1, max(0, x - tw//2):x + tw//2 + 1] = -1
-        return min(candidates, key=lambda target: target.x + target.width/2) if candidates else None
+        if not candidates:
+            return None
+        # Deduplicate overlapping detections across scale factors before indexing.
+        distinct: list[Target] = []
+        for cand in sorted(candidates, key=lambda target: target.confidence, reverse=True):
+            cx = cand.x + cand.width / 2
+            merge_gap = max(cand.width, width * 0.03)
+            if any(abs(cx - (kept.x + kept.width / 2)) < merge_gap for kept in distinct):
+                continue
+            distinct.append(cand)
+        ordered = sorted(distinct, key=lambda target: target.x + target.width / 2)
+        if len(ordered) < max(min_matches, team_index + 1):
+            return None
+        return ordered[team_index]
+
+    def match_leftmost(self, gray: np.ndarray, name: str) -> Target | None:
+        """Find every label instance and choose the leftmost, regardless of score."""
+        return self.match_team(gray, name, 0)

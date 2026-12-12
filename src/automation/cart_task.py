@@ -147,7 +147,7 @@ class OkCartBackend:
         if height < target_height:
             scale = target_height / height
             crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        return self.task.ocr(frame=crop, threshold=.73)
+        return self.task.ocr(frame=crop, threshold=.55)
 
     def tab(self):
         self._check()

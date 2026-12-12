@@ -19,15 +19,24 @@ from .native_safety import FrameUnavailable, read_native_frame, release_key, rel
 
 logger = Logger.get_logger(__name__)
 
+TEAM_OPTIONS = ("团队1", "团队2")
+
+
+def resolve_team_index(choice) -> int:
+    if choice in TEAM_OPTIONS:
+        return TEAM_OPTIONS.index(choice)
+    raise ValueError(f"团队选择必须为 {' 或 '.join(TEAM_OPTIONS)}")
+
 
 class NshmFarmTask(BaseTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = "千蛊迷阵自动刷副本"
-        self.description = "第一个团队：就位、W 前进并每 0.5 秒 Tab 寻敌、接近、自动攻击、复活和循环，可选完成后返回主界面"
+        self.description = "可选团队1或团队2：就位、W 前进并每 0.5 秒 Tab 寻敌、接近、自动攻击、复活和循环，可选完成后返回主界面"
         self.enable_after_start = False
         self.default_config.update({
             "Game Executable Path": "",
+            "团队选择": "团队1",
             "Repeat Count": 2,
             "完成后返回主界面": False,
             "自动攻击按键设置": "e",
@@ -48,6 +57,7 @@ class NshmFarmTask(BaseTask):
         })
         self.config_description.update({
             "Game Executable Path": "逆水寒手游桌面版启动器路径",
+            "团队选择": "在千蛊迷阵快速定位栏选择目标团队：团队1（左起第1个团队）或团队2（左起第2个团队）",
             "Repeat Count": "总通关场数，2 表示通关两场，只重新开始一次",
             "State Timeout": "菜单和按钮状态等待上限（秒）",
             "Entry Timeout": "等待就位和实际进入副本的上限（秒）",
@@ -66,10 +76,13 @@ class NshmFarmTask(BaseTask):
             "自动攻击长按秒数": "血量下降或 W 按满 3 秒后长按自动攻击键，默认 5 秒",
             "攻击后判定秒数": "松开自动攻击键后连续观察血量，默认 10 秒；仍不下降则停止提示",
         })
-        self.config_type.update({"Game Executable Path": {
-            "type": "file_selector", "selector_type": "file",
-            "filter": "Executable Files (*.exe)", "dialog_title": "选择逆水寒启动器",
-        }})
+        self.config_type.update({
+            "Game Executable Path": {
+                "type": "file_selector", "selector_type": "file",
+                "filter": "Executable Files (*.exe)", "dialog_title": "选择逆水寒启动器",
+            },
+            "团队选择": {"type": "drop_down", "options": list(TEAM_OPTIONS)},
+        })
         # Retain old saved values for compatibility, but hide unused options.
         for key in ("Restart Delay", "Long Wait Replace Threshold", "Template Threshold",
                     "Screen Template Threshold", "Reference Template Height",
@@ -130,7 +143,12 @@ class NshmFarmTask(BaseTask):
                 attack_seconds=float(self.config.get("自动攻击长按秒数", 5)),
                 combat_check_seconds=float(self.config.get("攻击后判定秒数", 10)),
             )
-            self._vision = FarmVision(self.project_root / "assets" / "nshm_features", self._farm_vision_config())
+            team_index = resolve_team_index(self.config.get("团队选择", "团队1"))
+            self._vision = FarmVision(
+                self.project_root / "assets" / "nshm_features",
+                self._farm_vision_config(),
+                team_index=team_index,
+            )
             flow = FarmFlow(backend, settings)
             success = flow.run(start_in_instance=resume_instance)
             self._event("complete" if success else "stopped", completed=flow.completed_runs)
@@ -234,6 +252,11 @@ class OkFarmBackend:
         if hasattr(interaction, "clickable") and not interaction.clickable():
             raise FarmInterrupted("input", "游戏窗口失去前台焦点")
 
+    def _team_index(self) -> int:
+        config = getattr(self.task, "config", None)
+        choice = config.get("团队选择", "团队1") if isinstance(config, dict) else "团队1"
+        return resolve_team_index(choice)
+
     def _ocr(self, pattern, roi):
         start = time.monotonic()
         try:
@@ -258,7 +281,20 @@ class OkFarmBackend:
             self._ocr_timings_logged.add(pattern)
         if not boxes:
             return None
-        box = min(boxes, key=lambda value: value.x) if pattern == "^团队$" else max(boxes, key=lambda value: value.confidence)
+        if pattern == "^团队$":
+            distinct = []
+            for cand in sorted(boxes, key=lambda value: value.confidence, reverse=True):
+                cx = cand.x + cand.width / 2
+                if any(abs(cx - (kept.x + kept.width / 2)) < max(cand.width, kept.width, 1) for kept in distinct):
+                    continue
+                distinct.append(cand)
+            ordered = sorted(distinct, key=lambda value: value.x + value.width / 2)
+            idx = self._team_index()
+            if idx >= len(ordered):
+                return None
+            box = ordered[idx]
+        else:
+            box = max(boxes, key=lambda value: value.confidence)
         self.task._event("ocr", pattern=pattern, text=box.name, confidence=float(box.confidence))
         return Target(box.x, box.y, box.width, box.height, float(box.confidence), text=box.name)
 
@@ -477,12 +513,22 @@ class OkFarmBackend:
             def observe_search():
                 nonlocal instance_seen, tap_worker, tap_worker_started
                 nonlocal page_confirmation_pending, page_confirmation_deadline
+                capture_misses = 0
                 while True:
                     if tap_errors:
                         raise tap_errors[0]
                     self._check_input()
                     check_deadline()
-                    current = self._observe_once()
+                    try:
+                        current = self._observe_once()
+                    except FarmInterrupted as error:
+                        if error.state != "capture" or capture_misses >= 2:
+                            raise
+                        capture_misses += 1
+                        self.task._event("capture_retry", attempt=capture_misses, limit=2, reason=error.description)
+                        self._recovery_wait(min(.15, max(0, deadline - time.monotonic())))
+                        continue
+                    capture_misses = 0
                     if current.signals & terminal:
                         return current
                     if "instance" in current.signals:
@@ -716,7 +762,9 @@ class OkFarmBackend:
         return time.monotonic()
 
     def status(self, label, completed):
-        labels = {"main": "等待主界面", "menu": "打开菜单", "dungeons": "选择千蛊迷阵", "detail": "选择第一个团队", "start_popup": "开始副本", "ready": "等待就位", "ready_transition": "确认已就位", "entering_instance": "等待实际进本", "instance": "已进入副本", "settle": "入场后等待", "boss": "等待通关", "restart": "重新开始", "restart_confirm": "确认重新挑战", "completed": "已通关"}
+        config = getattr(self.task, "config", None)
+        team_choice = config.get("团队选择", "团队1") if isinstance(config, dict) else "团队1"
+        labels = {"main": "等待主界面", "menu": "打开菜单", "dungeons": "选择千蛊迷阵", "detail": f"选择{team_choice}", "start_popup": "开始副本", "ready": "等待就位", "ready_transition": "确认已就位", "entering_instance": "等待实际进本", "instance": "已进入副本", "settle": "入场后等待", "boss": "等待通关", "restart": "重新开始", "restart_confirm": "确认重新挑战", "completed": "已通关"}
         labels.update({"target_lock": "持续 W 前进，每 0.5 秒 Tab 寻找血条", "approach": "向前移动并观察血量", "auto_attack": "长按自动攻击键", "combat_check": "确认战斗开始", "leave": "离开副本", "leave_confirm": "确认返回主界面", "return_main": "等待返回主界面"})
         labels.update({"revive_wait": "等待角色复活和再起保护结束", "revive_ready": "复活完成，恢复自动攻击"})
         self.task.info_set("current state", labels.get(label, label))

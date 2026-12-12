@@ -334,9 +334,17 @@ class DailyActivitiesFlow:
     def _exit_party(self) -> None:
         since: float | None = None
         welcome_dismissed = False
+        confirm_obs: ActivityObservation | None = None
+        already_left = False
 
         def request_exit(current: ActivityObservation) -> bool:
-            nonlocal since, welcome_dismissed
+            nonlocal since, welcome_dismissed, confirm_obs, already_left
+            if current.page == "party_exit_confirm":
+                confirm_obs = current
+                return True
+            if current.page in {"flying", "main"}:
+                already_left = True
+                return True
             if current.page != "party_scene":
                 since = None
                 # The welcome page can appear several seconds after the HUD.
@@ -364,9 +372,14 @@ class DailyActivitiesFlow:
             # The HUD can appear before entry/loading and the intro transition
             # finish. Require sustained scene recognition before each exit try.
             since = None
+            confirm_obs = None
+            already_left = False
             self._wait("party_exit", request_exit, timeout=self.settings.loading_timeout)
+            if already_left:
+                break
             try:
-                self._click("party_exit_confirm", "confirm_exit", retry_target_change=True)
+                self._click("party_exit_confirm", "confirm_exit", observed=confirm_obs,
+                            retry_target_change=True, advanced_to=frozenset({"flying", "main"}))
             except DailyActivityError as error:
                 # Only a confirmation that was never clicked can be reopened.
                 # Input/focus failures and other states still stop immediately.
