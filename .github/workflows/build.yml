@@ -92,9 +92,11 @@ jobs:
 
       - name: Build Windows installer with PyAppify
         id: build-app
-        uses: ok-oldking/pyappify-action@master
+        uses: ok-oldking/pyappify-action@b5cdc88a19d855e43e60810f1d93e1638f991323
         with:
+          version: v2.0.1
           add_version_name: true
+          package_update: true
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

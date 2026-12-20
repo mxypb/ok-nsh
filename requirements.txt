@@ -30,6 +30,8 @@ decorator==5.3.1
     # via retry2
 deprecation==2.1.0
     # via adbutils
+dulwich==1.2.22
+    # via pyappify
 h11==0.16.0
     # via
     #   httpcore2
@@ -55,28 +57,28 @@ mouse==0.7.1
     # via ok-script
 numpy==2.5.4
     # via
+    #   ok-opencv-minimal
     #   ok-script
-    #   opencv-python
-    #   openvino
+    #   openvino-minimal
     #   shapely
 ok-d3dshot==0.1.5
     # via ok-script
+ok-opencv-minimal==5.1.0.95
+    # via ok-script-app (pyproject.toml)
 ok-pyside-minimal==6.12.0.post2
     # via ok-script
-ok-script[adb,default,ocr,qt]==3.0.0b3
+ok-script[adb, default, ocr, qt]==3.0.27b7
     # via ok-script-app (pyproject.toml)
-onnxocr-ppocrv5==0.0.22
+onnxocr-ppocrv6==0.0.1
     # via ok-script
 opencc==1.2.0
     # via ok-script
-opencv-python==5.0.0.93
-    # via ok-script-app (pyproject.toml)
 opentelemetry-api==1.45.2
     # via mcp
-openvino==2026.4.1
+openvino-minimal==2026.5.1
     # via ok-script-app (pyproject.toml)
 openvino-telemetry==2025.2.0
-    # via openvino
+    # via openvino-minimal
 packaging==26.3
     # via deprecation
 pillow==13.0.0
@@ -84,17 +86,19 @@ pillow==13.0.0
     #   adbutils
     #   ok-d3dshot
     #   ok-script
-    #   onnxocr-ppocrv5
+    #   onnxocr-ppocrv6
 psutil==7.2.2
     # via
     #   ok-script
     #   pycaw
-pyappify==1.0.13
-    # via ok-script
+pyappify[standalone]==1.0.29
+    # via
+    #   ok-script-app (pyproject.toml)
+    #   ok-script
 pycaw==20240210
     # via ok-script
 pyclipper==1.4.0
-    # via onnxocr-ppocrv5
+    # via onnxocr-ppocrv6
 pycparser==3.12
     # via cffi
 pydantic==2.14.2
@@ -130,7 +134,7 @@ rpds-py==2026.9.1
     #   jsonschema
     #   referencing
 shapely==2.2.0
-    # via onnxocr-ppocrv5
+    # via onnxocr-ppocrv6
 shiboken6==6.12.0
     # via ok-pyside-minimal
 six==1.17.0
@@ -163,6 +167,10 @@ typing-inspection==0.4.4
     #   mcp
     #   pydantic
 urllib3==2.8.0
-    # via requests
+    # via
+    #   dulwich
+    #   requests
 uvicorn==0.54.0
     # via mcp
+websockets==17.4
+    # via ok-script

@@ -11,6 +11,10 @@ profiles:
     pip_args: "--no-deps"
     use_pythonw: true
     show_add_defender: true
+    update:
+      sources:
+        - type: github
+          repo: "mxypb/ok-nsh"
     # PYTHONPATH: "" # 可选，默认为空
 
   # 如需单独提供国内加速更新源（如 CNB），可取消注释并配置对应仓库地址：

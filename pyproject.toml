@@ -8,7 +8,13 @@ dependencies = []
 [project.optional-dependencies]
 # ok-script 3 通过 ok-pyside-minimal 提供 Qt 桌面界面
 qt = [
-    "ok-script[adb,default,ocr,qt]==3.0.0b3",
-    "openvino",
-    "opencv-python",
+    "ok-script[adb,default,ocr,qt]==3.0.27b7",
+    "pyappify[standalone]==1.0.29",
+    "openvino-minimal",
+    "ok-opencv-minimal",
 ]
+
+[tool.ok-nsh.upstream]
+repo = "ok-oldking/ok-script-app"
+tag = "v1.1.23"
+ok_script = "3.0.27b7"

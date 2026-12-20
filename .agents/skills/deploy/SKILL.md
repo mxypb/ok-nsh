@@ -23,6 +23,20 @@ Use `scripts/next_tag.py` to calculate tags; it ignores tags outside these forma
 
 ## Workflow
 
+0. **Check upstream `ok-script-app` version first (mandatory for `ok-nsh`)**:
+   `ok-nsh` is the primary repository; before every build/release, verify whether `ok-nsh` is already aligned with the latest official `ok-oldking/ok-script-app` release:
+
+   ```powershell
+   .\.venv\Scripts\python.exe .agents\skills\deploy\scripts\check_upstream.py --check
+   ```
+
+   - If it outputs `STATUS: UP_TO_DATE` (exit code `0`), proceed directly to Step 1.
+   - If it outputs `STATUS: OUTDATED` (exit code `2`):
+     1. Run `.\.venv\Scripts\python.exe .agents\skills\deploy\scripts\check_upstream.py --apply` to update `pyproject.toml` and `requirements.txt` to the latest upstream release.
+     2. Review whether upstream changed `main.py`, `pyappify.yml`, or `.github/workflows/build.yml` and merge any needed structural updates while preserving `ok-nsh`-specific config and privacy boundaries.
+     3. Sync the local `.venv` with the updated `requirements.txt` (`uv pip install --python .\.venv\Scripts\python.exe --no-deps -r requirements.txt` or `.\.venv\Scripts\pip.exe install --no-deps -r requirements.txt`) and run `.\run_tests.ps1` to confirm full compatibility before committing and tagging.
+   - If the upstream lookup fails due to network error, stop and report instead of guessing.
+
 1. Inspect the worktree with `git status --short --branch` and inspect the relevant diff.
    Do not include unrelated user changes in the deployment commit. If the intended commit contents are ambiguous, confirm them before staging.
 2. Confirm the changes are ready to ship.
@@ -37,9 +51,9 @@ Use `scripts/next_tag.py` to calculate tags; it ignores tags outside these forma
 4. Calculate the tag before committing, selecting `release`, `beta`, or `alpha` from the user's command. Include the publishing remote when configured, typically `origin`, so local and published tag names are both considered without overwriting an existing local tag:
 
    ```powershell
-   .\.venv\Scripts\python.exe .agent\skills\deploy\scripts\next_tag.py release --remote origin
-   .\.venv\Scripts\python.exe .agent\skills\deploy\scripts\next_tag.py beta --remote origin
-   .\.venv\Scripts\python.exe .agent\skills\deploy\scripts\next_tag.py alpha --remote origin
+   .\.venv\Scripts\python.exe .agents\skills\deploy\scripts\next_tag.py release --remote origin
+   .\.venv\Scripts\python.exe .agents\skills\deploy\scripts\next_tag.py beta --remote origin
+   .\.venv\Scripts\python.exe .agents\skills\deploy\scripts\next_tag.py alpha --remote origin
    ```
 
    If no repository `.venv` exists, run the script with available Python. If remote tag lookup fails, stop before creating a version tag rather than guessing from stale local tags.
