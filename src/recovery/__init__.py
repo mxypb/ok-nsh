@@ -1,0 +1,52 @@
+"""Layered fault recovery package (L0 human intent, L1 refocus, L2 multimodal AI)."""
+from .ai_healer import AiAction, AiFaultHealer, AiRecoveryResult
+from .focus_guard import FocusGuard, InterruptionKind
+from .options import (
+    AI_RECOVERY_OPTION_NAME,
+    DEFAULT_AI_RECOVERY_CONFIG,
+    KEY_AI_API_KEY,
+    KEY_AI_API_URL,
+    KEY_AI_ENABLED,
+    KEY_AI_MAX_INTERVENTIONS,
+    KEY_AI_MAX_STEPS,
+    KEY_AI_MODEL,
+    KEY_AI_PROTOCOL,
+    KEY_AI_TIMEOUT_SEC,
+    KEY_AUTO_REFOCUS,
+    KEY_HUMAN_IDLE_RESUME_SEC,
+    KEY_HUMAN_WINDOW_SEC,
+    PROTOCOL_AUTO,
+    PROTOCOL_CHAT_COMPLETIONS,
+    PROTOCOL_RESPONSES,
+    ai_recovery_options,
+    get_ai_recovery_config,
+)
+from .recovery_manager import RecoveryOutcome, SmartRecoveryManager
+
+__all__ = [
+    "AI_RECOVERY_OPTION_NAME",
+    "DEFAULT_AI_RECOVERY_CONFIG",
+    "KEY_AI_API_KEY",
+    "KEY_AI_API_URL",
+    "KEY_AI_ENABLED",
+    "KEY_AI_MAX_INTERVENTIONS",
+    "KEY_AI_MAX_STEPS",
+    "KEY_AI_MODEL",
+    "KEY_AI_PROTOCOL",
+    "KEY_AI_TIMEOUT_SEC",
+    "KEY_AUTO_REFOCUS",
+    "KEY_HUMAN_IDLE_RESUME_SEC",
+    "KEY_HUMAN_WINDOW_SEC",
+    "PROTOCOL_AUTO",
+    "PROTOCOL_CHAT_COMPLETIONS",
+    "PROTOCOL_RESPONSES",
+    "ai_recovery_options",
+    "get_ai_recovery_config",
+    "InterruptionKind",
+    "FocusGuard",
+    "AiAction",
+    "AiRecoveryResult",
+    "AiFaultHealer",
+    "RecoveryOutcome",
+    "SmartRecoveryManager",
+]

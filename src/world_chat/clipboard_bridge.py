@@ -1,6 +1,29 @@
 """Temporarily paste text while retaining the desktop clipboard MIME formats."""
 from contextlib import contextmanager
 
+# Standard Windows clipboard formats asking clipboard history / cloud sync /
+# third-party monitors to ignore transient automation writes.
+_CLIPBOARD_SUPPRESS_FORMATS = (
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "CanIncludeInClipboardHistory",
+    "CanUploadToCloudClipboard",
+)
+_DWORD_ZERO = b"\x00\x00\x00\x00"
+_SENTINEL_PREFIX = "ok-script-clipboard-check-"
+
+
+def _attach_suppress_flags(mime_data):
+    for fmt in _CLIPBOARD_SUPPRESS_FORMATS:
+        mime_data.setData(fmt, _DWORD_ZERO)
+    return mime_data
+
+
+def _build_private_text_mime(text):
+    from PySide6.QtCore import QMimeData
+    mime = QMimeData()
+    mime.setText(text)
+    return _attach_suppress_flags(mime)
+
 
 def on_ui(task, fn):
     from ok import og
@@ -22,20 +45,26 @@ def set_clipboard_text(task, text):
     def put():
         import win32clipboard
         from PySide6.QtWidgets import QApplication
-        QApplication.clipboard().setText(text)
+        QApplication.clipboard().setMimeData(_build_private_text_mime(text))
         return win32clipboard.GetClipboardSequenceNumber()
     return on_ui(task, put)
 
 
 def replace_owned_text(task, sequence, expected, replacement):
-    """Only begin the copy probe while our pasted clipboard text is still owned."""
+    """Only begin the copy probe while our pasted clipboard text is still present.
+
+    Third-party clipboard managers (e.g. uTools / Ditto / Windows history) may
+    inspect or normalize clipboard formats and bump the Win32 sequence number
+    without altering the text itself; rely on the text match so harmless
+    monitor activity does not abort sending.
+    """
     def replace():
         import win32clipboard
         from PySide6.QtWidgets import QApplication
         clipboard = QApplication.clipboard()
-        if win32clipboard.GetClipboardSequenceNumber() != sequence or clipboard.text() != expected:
+        if clipboard.text() != expected:
             return None
-        clipboard.setText(replacement)
+        clipboard.setMimeData(_build_private_text_mime(replacement))
         return win32clipboard.GetClipboardSequenceNumber()
     return on_ui(task, replace)
 
@@ -56,13 +85,23 @@ def preserved_clipboard(task):
                 result.setUrls(source.urls())
         return result
     saved = on_ui(task, snapshot)
-    state = {"owned_sequence": None}
+    state = {"owned_sequence": None, "owned_texts": set()}
     try:
         yield state
     finally:
         def restore():
             import win32clipboard
             from PySide6.QtWidgets import QApplication
-            if win32clipboard.GetClipboardSequenceNumber() == state["owned_sequence"]:
-                QApplication.clipboard().setMimeData(saved)
+            clipboard = QApplication.clipboard()
+            current_seq = win32clipboard.GetClipboardSequenceNumber()
+            current_text = clipboard.text()
+            owned_texts = state.get("owned_texts") or ()
+            still_owned = (
+                current_seq == state.get("owned_sequence")
+                or current_text.startswith(_SENTINEL_PREFIX)
+                or current_text in owned_texts
+            )
+            if still_owned:
+                _attach_suppress_flags(saved)
+                clipboard.setMimeData(saved)
         on_ui(task, restore)

@@ -238,4 +238,175 @@ class BackendCompatibilityTests(unittest.TestCase):
             self.assertFalse(WorldChatTask.run(task))
         flow.assert_not_called()
 
+
+class ClipboardConflictResilienceTests(unittest.TestCase):
+    def _make_task(self, config=None):
+        frame = np.ones((100, 200, 3), np.uint8)
+        clock = [0.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        task = SimpleNamespace(
+            config=config if config is not None else {'发言文字': '招人测试', '粘贴后复制核对': True},
+            enabled=True, paused=False, exit_is_set=lambda: False, _stop_reason=None,
+            executor=SimpleNamespace(
+                paused=False, check_enabled=Mock(),
+                interaction=SimpleNamespace(clickable=lambda: True, send_key_up=Mock()),
+            ),
+            _verify_target=Mock(), next_frame=Mock(return_value=frame), _last_frame=None,
+            _region=Mock(return_value='input_box'), click=Mock(), _event=Mock(),
+            wait=Mock(side_effect=advance), _chord=Mock(), now=lambda: clock[0],
+            _detect=Mock(return_value=ChatView(True, True, False, 'send')),
+        )
+        for name in ['_check_active', '_frame', 'require_world', '_click_control']:
+            setattr(task, name, MethodType(getattr(WorldChatTask, name), task))
+        return task
+
+    def test_copy_probe_retries_on_transient_clipboard_lock_and_succeeds(self):
+        task = self._make_task()
+        captured_sentinel = []
+        reads = [0]
+
+        def fake_replace(t, seq, expected, replacement):
+            captured_sentinel.append(replacement)
+            return 2
+
+        def fake_read(t):
+            reads[0] += 1
+            # First probe round times out (stays sentinel as if uTools locked Ctrl+C),
+            # second probe round succeeds and returns pasted text.
+            if task._chord.call_args_list.count(unittest.mock.call('c')) < 2:
+                return captured_sentinel[-1], 2
+            return '招人测试', 3
+
+        @contextmanager
+        def fake_preserved(t):
+            yield {'owned_sequence': None, 'owned_texts': set()}
+
+        with patch('src.world_chat.world_chat_task.preserved_clipboard', fake_preserved), \
+             patch('src.world_chat.world_chat_task.set_clipboard_text', return_value=1), \
+             patch('src.world_chat.world_chat_task.replace_owned_text', side_effect=fake_replace), \
+             patch('src.world_chat.world_chat_task.read_clipboard', side_effect=fake_read):
+            WorldChatTask.paste_verified(task, '招人测试')
+
+        self.assertGreaterEqual(task._chord.call_args_list.count(unittest.mock.call('c')), 2)
+        self.assertIn('paste_verified', [c.args[0] for c in task._event.call_args_list])
+
+    def test_paste_verified_skips_copy_probe_when_disabled(self):
+        task = self._make_task({'发言文字': '招人测试', '粘贴后复制核对': False})
+
+        @contextmanager
+        def fake_preserved(t):
+            yield {'owned_sequence': None, 'owned_texts': set()}
+
+        with patch('src.world_chat.world_chat_task.preserved_clipboard', fake_preserved), \
+             patch('src.world_chat.world_chat_task.set_clipboard_text', return_value=1) as set_clip, \
+             patch('src.world_chat.world_chat_task.replace_owned_text') as replace_clip, \
+             patch('src.world_chat.world_chat_task.read_clipboard') as read_clip:
+            WorldChatTask.paste_verified(task, '招人测试')
+
+        set_clip.assert_called_once_with(task, '招人测试')
+        replace_clip.assert_not_called()
+        read_clip.assert_not_called()
+        self.assertNotIn(unittest.mock.call('c'), task._chord.call_args_list)
+        self.assertIn('paste_verified', [c.args[0] for c in task._event.call_args_list])
+
+    def test_replace_owned_text_allows_sequence_bump_and_sets_suppress_flags(self):
+        from src.world_chat import clipboard_bridge as cb
+
+        class FakeMime:
+            def __init__(self):
+                self._text = ''
+                self.data_map = {}
+            def setText(self, val):
+                self._text = val
+            def text(self):
+                return self._text
+            def setData(self, fmt, raw):
+                self.data_map[fmt] = raw
+
+        class FakeClipboard:
+            def __init__(self, initial):
+                self._text = initial
+                self.last_mime = None
+            def text(self):
+                return self._text
+            def setMimeData(self, mime):
+                self.last_mime = mime
+                self._text = mime.text()
+
+        clip = FakeClipboard('招人测试')
+        fake_qapp = SimpleNamespace(clipboard=lambda: clip)
+        fake_qt_core = SimpleNamespace(QMimeData=FakeMime)
+        fake_qt_widgets = SimpleNamespace(QApplication=fake_qapp)
+        # Sequence bumped from 10 to 99 by a third-party monitor, but text unchanged.
+        fake_win32 = SimpleNamespace(GetClipboardSequenceNumber=lambda: 99)
+
+        with patch.object(cb, 'on_ui', side_effect=lambda t, fn: fn()), \
+             patch.dict(sys.modules, {
+                 'win32clipboard': fake_win32,
+                 'PySide6.QtCore': fake_qt_core,
+                 'PySide6.QtWidgets': fake_qt_widgets,
+             }):
+            seq = cb.replace_owned_text(None, 10, '招人测试', 'ok-script-clipboard-check-abc')
+        self.assertEqual(seq, 99)
+        self.assertEqual(clip.text(), 'ok-script-clipboard-check-abc')
+        for fmt in cb._CLIPBOARD_SUPPRESS_FORMATS:
+            self.assertEqual(clip.last_mime.data_map.get(fmt), cb._DWORD_ZERO)
+
+    def test_preserved_clipboard_restores_residual_sentinel_even_if_sequence_changed(self):
+        from src.world_chat import clipboard_bridge as cb
+
+        class FakeMime:
+            def __init__(self, text=''):
+                self._text = text
+                self.data_map = {'text/plain': text.encode('utf-8')} if text else {}
+            def formats(self):
+                return list(self.data_map.keys())
+            def data(self, name):
+                return self.data_map[name]
+            def setData(self, name, val):
+                self.data_map[name] = val
+            def hasImage(self):
+                return False
+            def hasUrls(self):
+                return False
+
+        class FakeClipboard:
+            def __init__(self):
+                self.saved_source = FakeMime('原有内容')
+                self._text = '原有内容'
+                self.restored = None
+            def mimeData(self):
+                return self.saved_source
+            def text(self):
+                return self._text
+            def setMimeData(self, mime):
+                self.restored = mime
+
+        clip = FakeClipboard()
+        fake_qapp = SimpleNamespace(clipboard=lambda: clip)
+        fake_qt_core = SimpleNamespace(QMimeData=FakeMime)
+        fake_qt_widgets = SimpleNamespace(QApplication=fake_qapp)
+        seq_counter = [10]
+        fake_win32 = SimpleNamespace(GetClipboardSequenceNumber=lambda: seq_counter[0])
+
+        with patch.object(cb, 'on_ui', side_effect=lambda t, fn: fn()), \
+             patch.dict(sys.modules, {
+                 'win32clipboard': fake_win32,
+                 'PySide6.QtCore': fake_qt_core,
+                 'PySide6.QtWidgets': fake_qt_widgets,
+             }):
+            with cb.preserved_clipboard(None) as state:
+                state['owned_sequence'] = 10
+                clip._text = 'ok-script-clipboard-check-deadbeef'
+                seq_counter[0] = 42  # Sequence changed by monitor, but sentinel still stuck!
+
+        self.assertIsNotNone(clip.restored)
+        self.assertEqual(clip.restored.data_map.get('text/plain'), '原有内容'.encode('utf-8'))
+        for fmt in cb._CLIPBOARD_SUPPRESS_FORMATS:
+            self.assertEqual(clip.restored.data_map.get(fmt), cb._DWORD_ZERO)
+
+
 if __name__=='__main__': unittest.main(verbosity=2)

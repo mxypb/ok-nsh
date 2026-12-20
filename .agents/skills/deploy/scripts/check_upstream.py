@@ -80,13 +80,30 @@ def _read_local_upstream() -> tuple[str, str, str]:
 
 def _fetch_latest_release(repo: str, include_prerelease: bool, opener: urllib.request.OpenerDirector) -> dict:
     url = f"https://api.github.com/repos/{repo}/releases?per_page=10"
-    releases = json.loads(_http_get_text(url, opener))
-    for release in releases:
-        if release.get("draft"):
-            continue
-        if not include_prerelease and release.get("prerelease"):
-            continue
-        return release
+    try:
+        releases = json.loads(_http_get_text(url, opener))
+        for release in releases:
+            if release.get("draft"):
+                continue
+            if not include_prerelease and release.get("prerelease"):
+                continue
+            return release
+    except Exception:
+        if include_prerelease:
+            raise
+        # Fallback to GitHub web redirect (no REST API rate limit).
+        req = urllib.request.Request(
+            f"https://github.com/{repo}/releases/latest",
+            headers={"User-Agent": "ok-nsh-upstream-check"},
+        )
+        with opener.open(req, timeout=20) as resp:
+            final_url = resp.geturl()
+        marker = "/releases/tag/"
+        if marker in final_url:
+            tag = final_url.split(marker, 1)[1].split("?", 1)[0].strip("/")
+            if tag:
+                return {"tag_name": tag}
+        raise
     raise RuntimeError(f"No matching release found in {repo}")
 
 

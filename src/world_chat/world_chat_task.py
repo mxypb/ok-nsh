@@ -11,10 +11,33 @@ import numpy as np
 from ok import BaseTask
 from ok.task.exceptions import TaskDisabledException
 
+from src.notifications import notify_task_event
+
 from .clipboard_bridge import preserved_clipboard, read_clipboard, set_clipboard_text, replace_owned_text
 from .world_chat_flow import ChatError, ChatSettings, ChatStopped, WorldChatFlow
 from .game_focus import activate_game
 from .native_safety import FrameUnavailable, read_native_frame, release_key, release_left_button
+
+
+def _is_manual_world_chat_stop(task, error) -> bool:
+    """L0 manual-stop classifier for WorldChatTask (manual stop/pause/exit vs focus loss/errors)."""
+    stop_flag = getattr(task, "_stop_is_manual", None)
+    if stop_flag is not None:
+        return bool(stop_flag)
+    if isinstance(error, TaskDisabledException):
+        return True
+    if isinstance(error, ChatStopped):
+        if getattr(task, "paused", False):
+            return True
+        executor = getattr(task, "executor", None)
+        if executor is not None and getattr(executor, "paused", False):
+            return True
+        if not getattr(task, "enabled", True):
+            return True
+        exit_fn = getattr(task, "exit_is_set", None)
+        if callable(exit_fn) and exit_fn():
+            return True
+    return False
 
 
 @dataclass
@@ -32,12 +55,14 @@ class WorldChatTask(BaseTask):
         self.description = "回车打开聊天，选择世界并粘贴发言；按间隔发送，离开聊天或失焦立即停止"
         self.enable_after_start = False
         self.default_config.update({"发言文字": "", "发送间隔（秒）": 30.0,
-                                    "持续发送": False, "发送次数": 1})
+                                    "持续发送": False, "发送次数": 1,
+                                    "粘贴后复制核对": True})
         self.config_description.update({
             "发言文字": "每次发送的单行文字",
             "发送间隔（秒）": "两次发送之间的等待秒数",
             "持续发送": "开启后持续发送，忽略次数",
             "发送次数": "关闭持续发送时生效",
+            "粘贴后复制核对": "关闭可跳过 Ctrl+C 剪贴板回读，仅靠输入框非空确认粘贴，彻底避免与第三方剪贴板工具冲突",
         })
         self.config_type.update({"发言文字": {"type": "line_edit"},
                                  "发送间隔（秒）": {"min": .1, "max": 86400},
@@ -45,6 +70,7 @@ class WorldChatTask(BaseTask):
         self._last_frame = None
         self._run_dir = None
         self._stop_reason = None
+        self._stop_is_manual = None
         self._ctrl_down = False
         self._ctrl_lock = threading.Lock()
         self._ctrl_interaction = None
@@ -270,31 +296,63 @@ class WorldChatTask(BaseTask):
         frame = self._last_frame
         self._check_active()
         self._click_control(self._region("box_chat_input", frame), down_time=.08)
+        cfg = getattr(self, "config", None)
+        verify_copy = bool(cfg.get("粘贴后复制核对", True)) if isinstance(cfg, dict) else True
         with preserved_clipboard(self) as clip:
+            owned_texts = clip.setdefault("owned_texts", set())
+            owned_texts.add(text)
             clip["owned_sequence"] = set_clipboard_text(self, text)
             self._chord("a")
             self._chord("v")
             self.wait(.15)
             self.require_world(input_state=False, send_target=False)
-            self._chord("a")
-            sentinel = "ok-script-clipboard-check-" + uuid4().hex
-            sequence = replace_owned_text(self, clip["owned_sequence"], text, sentinel)
-            if sequence is None:
-                raise ChatError("剪贴板在粘贴期间被修改，未点击发送")
-            clip["owned_sequence"] = sequence
-            self._chord("c")
-            deadline = self.now() + 2
-            while True:
-                actual, sequence = read_clipboard(self)
-                if actual != sentinel:
+            if verify_copy:
+                actual = None
+                for paste_attempt in range(2):
+                    if paste_attempt > 0:
+                        self._event("paste_retry", attempt=paste_attempt)
+                        clip["owned_sequence"] = set_clipboard_text(self, text)
+                        self._chord("a")
+                        self._chord("v")
+                        self.wait(.15)
+                        self.require_world(input_state=False, send_target=False)
+                    self._chord("a")
+                    sentinel = "ok-script-clipboard-check-" + uuid4().hex
+                    owned_texts.add(sentinel)
+                    sequence = replace_owned_text(self, clip["owned_sequence"], text, sentinel)
+                    if sequence is None:
+                        raise ChatError("剪贴板在粘贴期间被修改，未点击发送")
+                    clip["owned_sequence"] = sequence
+                    # Retry Ctrl+C up to 3 times to survive transient OpenClipboard locks
+                    # from third-party clipboard history monitors.
+                    actual = sentinel
+                    for copy_attempt in range(3):
+                        if copy_attempt > 0:
+                            self._event("copy_probe_retry", attempt=copy_attempt)
+                            self._chord("a")
+                        else:
+                            self.wait(.06)
+                        self._chord("c")
+                        probe_deadline = self.now() + 0.7
+                        while True:
+                            actual, sequence = read_clipboard(self)
+                            if actual != sentinel:
+                                if actual == text:
+                                    clip["owned_sequence"] = sequence
+                                break
+                            if self.now() >= probe_deadline:
+                                break
+                            self.wait(.05)
+                        if actual != sentinel:
+                            break
+                    if actual == sentinel:
+                        if paste_attempt == 0:
+                            continue
+                        raise ChatError("无法复制核对输入框，未点击发送")
                     if actual == text:
-                        clip["owned_sequence"] = sequence
-                    break
-                if self.now() >= deadline:
-                    raise ChatError("无法复制核对输入框，未点击发送")
-                self.wait(.05)
-            if actual != text:
-                raise ChatError("输入框文字与设置不一致，未点击发送")
+                        break
+                if actual != text:
+                    raise ChatError("输入框文字与设置不一致，未点击发送")
         deadline = self.now() + 2
         while self.require_world(send_target=False).empty:
             if self.now() >= deadline:
@@ -340,6 +398,7 @@ class WorldChatTask(BaseTask):
         stop_watchdog = threading.Event()
         watcher = None
         self._stop_reason = None
+        self._stop_is_manual = None
         self._last_frame = None
         self._run_dir = Path(__file__).resolve().parents[2] / "runs" / (
             datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8])
@@ -364,10 +423,30 @@ class WorldChatTask(BaseTask):
             self.executor.feature_set.process_data()
             def watch_focus():
                 while not stop_watchdog.wait(.1):
-                    if (self.paused or self.executor.paused
-                            or self.executor.interaction is not interaction or not interaction.clickable()):
-                        self._stop_reason = "游戏失焦或任务暂停，停止发言"
-                        self.disable()
+                    exit_fn = getattr(self, "exit_is_set", None)
+                    if not getattr(self, "enabled", True) or (callable(exit_fn) and exit_fn()):
+                        self._stop_is_manual = True
+                        return
+                    if self.paused or self.executor.paused:
+                        self._stop_reason = "任务已暂停，停止发言"
+                        self._stop_is_manual = True
+                        disable = getattr(self, "disable", None)
+                        if callable(disable):
+                            disable()
+                        return
+                    if self.executor.interaction is not interaction:
+                        self._stop_reason = "输入方式已变化，停止发言"
+                        self._stop_is_manual = False
+                        disable = getattr(self, "disable", None)
+                        if callable(disable):
+                            disable()
+                        return
+                    if not interaction.clickable():
+                        self._stop_reason = "游戏失去前台焦点，停止发言"
+                        self._stop_is_manual = False
+                        disable = getattr(self, "disable", None)
+                        if callable(disable):
+                            disable()
                         return
             watcher = threading.Thread(target=watch_focus, name="world-chat-focus", daemon=True)
             watcher.start()
@@ -377,12 +456,32 @@ class WorldChatTask(BaseTask):
             self.info_set("状态", "已完成")
             self._event("complete", sent=count)
             self._evidence("complete")
+            progress = f"已发送 {count} 条" if settings.continuous else f"已发送 {count}/{settings.count} 条"
+            notify_task_event(
+                self,
+                status="已完成",
+                detail=f"世界频道发言已完成，共发送 {count} 条",
+                progress=progress,
+                error=False,
+                manual_stop=False,
+            )
             return True
         except (ChatError, ChatStopped, ValueError, TaskDisabledException, OSError) as error:
             reason = self._stop_reason or str(error) or "手动停止"
+            sent = flow.sent if flow else 0
+            manual_stop = _is_manual_world_chat_stop(self, error)
             self.info_set("状态", "已停止：" + reason)
-            self._event("stopped", reason=reason, sent=flow.sent if flow else 0)
+            self._event("stopped", reason=reason, sent=sent, manual_stop=manual_stop)
             self._evidence("stopped")
+            notify_task_event(
+                self,
+                status="已手动停止" if manual_stop else "异常中断",
+                detail=reason,
+                progress=f"已发送 {sent} 条",
+                frame=None if manual_stop else getattr(self, "_last_frame", None),
+                error=not manual_stop,
+                manual_stop=manual_stop,
+            )
             return False
         finally:
             stop_watchdog.set()

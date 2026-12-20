@@ -1,6 +1,7 @@
 """OK-Script adapter for the independent dungeon workflow."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -10,6 +11,9 @@ import threading
 from uuid import uuid4
 
 from ok import BaseTask, Logger
+from ok.task.exceptions import TaskDisabledException
+from src.notifications import notify_task_event
+from src.recovery import SmartRecoveryManager, get_ai_recovery_config
 from .farm_flow import FarmError, FarmInterrupted, TargetNotVisible, RecoveryExhausted, FarmFlow, FarmSettings, Observation, Target
 from .farm_vision import FarmVision
 from .game_focus import activate_game
@@ -98,6 +102,8 @@ class NshmFarmTask(BaseTask):
         self._held_interaction = None
         self._last_observation = None
         self._health_probe_pending = False
+        self._last_interruption_manual = False
+        self._recent_events = []
 
     @property
     def project_root(self):
@@ -109,9 +115,33 @@ class NshmFarmTask(BaseTask):
 
     def _event(self, kind, **details):
         logger.info(f"farm {kind}: {details}")
+        recent = getattr(self, "_recent_events", None)
+        if isinstance(recent, list):
+            recent.append(f"{kind}: {details}"[:160])
+            if len(recent) > 20:
+                del recent[:-20]
         if self._run_dir is not None:
             with (self._run_dir / "events.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps({"time": datetime.now().isoformat(), "event": kind, **details}, ensure_ascii=False) + "\n")
+
+    def _is_manual_stop(self, error=None) -> bool:
+        if getattr(self, "_last_interruption_manual", False):
+            return True
+        if isinstance(error, TaskDisabledException):
+            return True
+        exit_fn = getattr(self, "exit_is_set", None)
+        if callable(exit_fn) and exit_fn():
+            return True
+        if not getattr(self, "enabled", True) or getattr(self, "paused", False):
+            return True
+        executor = getattr(self, "executor", None)
+        if executor is not None and getattr(executor, "paused", False):
+            return True
+        if isinstance(error, FarmError) and error.state == "input":
+            desc = getattr(error, "description", "") or ""
+            if any(token in desc for token in ("任务已停止", "任务已暂停", "人工")):
+                return True
+        return False
 
     def _save_frame(self, label):
         save_frame(self, label)
@@ -121,13 +151,17 @@ class NshmFarmTask(BaseTask):
         self._run_dir.mkdir(parents=True, exist_ok=False)
         self._last_state = None
         self._last_frame = None
+        self._last_interruption_manual = False
+        self._recent_events = []
         self._event("start", version="0.2.0", config=dict(self.config))
+        total_completed = 0
+        target_runs = self.config.get("Repeat Count", 2)
         try:
             self._release_w()
             backend = OkFarmBackend(self)
             backend.recovery.execute(self._activate_game)
             settings = FarmSettings(
-                repeat_count=self.config.get("Repeat Count", 2),
+                repeat_count=target_runs,
                 state_timeout=float(self.config.get("State Timeout", 60)),
                 entry_timeout=float(self.config.get("Entry Timeout", 180)),
                 boss_timeout=float(self.config.get("End Screen Timeout", 1800)),
@@ -149,21 +183,103 @@ class NshmFarmTask(BaseTask):
                 self._farm_vision_config(),
                 team_index=team_index,
             )
-            flow = FarmFlow(backend, settings)
-            success = flow.run(start_in_instance=resume_instance)
-            self._event("complete" if success else "stopped", completed=flow.completed_runs)
+            current_settings = settings
+            current_resume = resume_instance
+            while True:
+                backend._completed_offset = total_completed
+                flow = FarmFlow(backend, current_settings)
+                try:
+                    success = flow.run(start_in_instance=current_resume)
+                except FarmError as error:
+                    total_completed += flow.completed_runs
+                    self._release_w()
+                    if (
+                        not self._is_manual_stop(error)
+                        and error.state in {"main", "page_recovery", "target_lock"}
+                        and backend._smart_recovery_active()
+                    ):
+                        outcome = backend.try_ai_recover_obstruction(
+                            expected_state="逆水寒千蛊迷阵副本或主界面，无未知弹窗遮挡",
+                            reason=str(error),
+                        )
+                        if outcome is not None and outcome.recovered:
+                            notify_task_event(
+                                self,
+                                status="AI 自愈恢复",
+                                detail=outcome.reason or "AI 视觉接管已恢复画面，继续当前刷本进度",
+                                title="刷副本 AI 自愈恢复",
+                                progress=f"已完成 {total_completed}/{target_runs} 场",
+                                error=False,
+                                manual_stop=False,
+                            )
+                            remaining = target_runs - total_completed
+                            if remaining <= 0:
+                                success = True
+                                break
+                            current_settings = replace(settings, repeat_count=remaining)
+                            current_resume = False
+                            continue
+                        if outcome is not None and outcome.manual:
+                            self._last_interruption_manual = True
+                    raise
+                total_completed += flow.completed_runs
+                break
+            self._event("complete" if success else "stopped", completed=total_completed)
             if success:
                 self._save_frame("complete")
                 self.info_set("current state", "已完成")
-                self.notification(f"已通关 {flow.completed_runs} 场", title="刷副本完成", tray=True, screenshot=False)
+                notify_task_event(
+                    self,
+                    status="已完成",
+                    detail=f"已通关 {total_completed} 场",
+                    title="刷副本完成",
+                    progress=f"{total_completed}/{target_runs} 场",
+                    error=False,
+                    manual_stop=False,
+                )
+            else:
+                notify_task_event(
+                    self,
+                    status="已手动停止",
+                    detail="任务已手动停止",
+                    title="刷副本已停止",
+                    progress=f"已完成 {total_completed}/{target_runs} 场",
+                    error=False,
+                    manual_stop=True,
+                )
             return success
+        except TaskDisabledException:
+            self._event("stopped", reason="manual_disabled", completed=total_completed)
+            notify_task_event(
+                self,
+                status="已手动停止",
+                detail="任务已手动停止",
+                title="刷副本已停止",
+                progress=f"已完成 {total_completed}/{target_runs} 场",
+                error=False,
+                manual_stop=True,
+            )
+            raise
         except (FarmError, ValueError, OSError) as error:
-            self._event("error", message=str(error))
+            manual_stop = self._is_manual_stop(error)
+            self._event("error", message=str(error), manual_stop=manual_stop, completed=total_completed)
             self._save_frame("error")
-            self.notification(str(error), title="刷副本已停止", error=True, tray=True, screenshot=False)
+            notify_task_event(
+                self,
+                status="已手动停止" if manual_stop else "异常中断",
+                detail=str(error),
+                title="刷副本已停止",
+                progress=f"已完成 {total_completed}/{target_runs} 场",
+                frame=None if manual_stop else self._last_frame,
+                error=not manual_stop,
+                manual_stop=manual_stop,
+            )
             self.disable()
             self._release_w()
-            if isinstance(error, RecoveryExhausted) or (isinstance(error, FarmError) and error.state in {"combat", "page_recovery", "revive"}):
+            if not manual_stop and (
+                isinstance(error, RecoveryExhausted)
+                or (isinstance(error, FarmError) and error.state in {"combat", "page_recovery", "revive"})
+            ):
                 self._stopped_popup(str(error))
             return False
         finally:
@@ -195,22 +311,183 @@ class NshmFarmTask(BaseTask):
             interaction = getattr(self, "_held_interaction", None) or self.executor.interaction
             key = getattr(self, "_held_key", "w")
             release_key(interaction, key)
+            rec = getattr(self, "_smart_recovery", None)
+            if rec is not None:
+                rec.record_automation_input()
             self._held = False
             self._held_interaction = None
             self._event("release", key=key)
 
 
+_FARM_RESUMABLE_SIGNALS = frozenset({
+    "main", "menu", "dungeons", "detail", "start_popup",
+    "ready", "ready_done", "instance", "finished",
+    "restart_confirm", "leave_confirm", "revive", "downed", "reviving",
+})
+
+
 class OkFarmBackend:
-    def __init__(self, task):
+    def __init__(self, task, *, smart_recovery=None):
         self.task = task
         self._ocr_timings_logged = set()
-        self.recovery = Recovery(self._recovery_wait, self._check_cancelled,
-                                 self._recovery_event, self.task._release_w, self._restore)
+        self._custom_smart_recovery = smart_recovery is not None
+        self.smart_recovery = smart_recovery or SmartRecoveryManager(event_logger=self._smart_recovery_event)
+        setattr(self.task, "_smart_recovery", self.smart_recovery)
+        self.recovery = Recovery(
+            self._recovery_wait,
+            self._check_cancelled,
+            self._recovery_event,
+            self.task._release_w,
+            self._restore,
+            ai_fallback=self._ai_fallback,
+        )
         self._state_before_retry = None
         self._pointer_parked = False
         self._instance_context = False
         self._target_searching = False
         self._frame_ocr_cache = None
+        self._completed_offset = 0
+
+    def _smart_recovery_active(self) -> bool:
+        return self._custom_smart_recovery or (get_ai_recovery_config() is not None)
+
+    def _smart_recovery_event(self, event_name, details):
+        if event_name == "l0_manual_focus_switch":
+            idle_sec = details.get("idle_target_sec", 0)
+            if idle_sec:
+                self.task.info_set("current state", f"检测到人工切窗，空闲 {idle_sec:g} 秒后自动切回")
+            else:
+                self.task.info_set("current state", "检测到人工切窗，等待手动切回游戏")
+        elif event_name == "l2_ai_start":
+            self.task.info_set("current state", f"AI 视觉接管恢复中（第 {details.get('intervention', 1)} 次）")
+        self.task._event(event_name, **details)
+
+    def _is_cancelled_bool(self) -> bool:
+        return self.stopped() or bool(self.task.executor.paused or self.task.paused)
+
+    def _try_activate_game(self):
+        try:
+            verify_game_target(self.task)
+        except Exception:
+            return
+        interaction = self.task.executor.interaction
+        activate_game(interaction)
+
+    def _capture_frame_for_ai(self):
+        self._check_cancelled()
+        interaction = self.task.executor.interaction
+        if callable(getattr(interaction, "clickable", None)) and not interaction.clickable():
+            self._try_activate_game()
+        try:
+            frame = read_native_frame(
+                self.task,
+                self._check_cancelled,
+                self._recovery_wait,
+                lambda **details: self.task._event("capture_retry", **details),
+                attempts=2,
+            )
+        except FrameUnavailable:
+            return None
+        self.task._last_frame = frame.copy()
+        return self.task._last_frame
+
+    def _ai_execute_click(self, nx: float, ny: float):
+        self._check_cancelled()
+        frame = getattr(self.task, "_last_frame", None)
+        if frame is None:
+            frame = self._capture_frame_for_ai()
+        if frame is None:
+            raise FarmInterrupted("capture", "AI 点击前无法获取游戏画面")
+        height, width = frame.shape[:2]
+        x = int(round(nx * width))
+        y = int(round(ny * height))
+        if not (0 <= x < width and 0 <= y < height):
+            raise FarmError("input", "AI 点击坐标超出游戏客户区")
+        self.smart_recovery.record_automation_input()
+        self.task._event("ai_click", x=x, y=y, nx=round(nx, 4), ny=round(ny, 4))
+        interaction = self.task.executor.interaction
+        if any(cls.__name__ == "PyDirectInteraction" for cls in type(interaction).__mro__):
+            import pydirectinput
+            try:
+                interaction.mouse_down(x, y, key="left")
+                time.sleep(0.12)
+            finally:
+                pydirectinput.mouseUp(button="left")
+                self.smart_recovery.record_automation_input()
+        else:
+            try:
+                self.task.click(x, y)
+            finally:
+                release_left_button(interaction)
+                self.smart_recovery.record_automation_input()
+
+    def _ai_execute_key(self, key: str):
+        self._check_cancelled()
+        interaction = self.task.executor.interaction
+        self.smart_recovery.record_automation_input()
+        self.task._event("ai_press", key=key)
+        try:
+            self.task.send_key(key, down_time=0.12)
+        finally:
+            release_key(interaction, key)
+
+    def _verify_farm_resumable(self, frame) -> bool:
+        vision = getattr(self.task, "_vision", None)
+        if vision is None or frame is None:
+            return False
+        self.task._last_frame = frame.copy()
+        use_ocr = self.task.config.get("OCR Fallback", True) if isinstance(getattr(self.task, "config", None), dict) else False
+        obs = vision.observe(self.task._last_frame, self._ocr if use_ocr else None)
+        if obs.signals & _FARM_RESUMABLE_SIGNALS:
+            return True
+        if (self._instance_context or self._target_searching) and use_ocr:
+            health = vision.read_boss_health(self.task._last_frame, self._ocr)
+            if health is not None:
+                return True
+        return False
+
+    def try_ai_recover_obstruction(self, *, expected_state: str, reason: str = ""):
+        if not self._smart_recovery_active():
+            return None
+        recent = list(getattr(self.task, "_recent_events", ()))
+        if reason:
+            recent.append(f"trigger: {reason}"[:160])
+        return self.smart_recovery.recover_obstruction(
+            task_name=str(getattr(self.task, "name", "千蛊迷阵自动刷副本")),
+            expected_state=expected_state,
+            capture_frame=self._capture_frame_for_ai,
+            execute_click=self._ai_execute_click,
+            execute_key=self._ai_execute_key,
+            refocus_game=self._try_activate_game,
+            verify_resumable=self._verify_farm_resumable,
+            check_cancelled=self._is_cancelled_bool,
+            wait_fn=self._recovery_wait,
+            release_inputs=self.task._release_w,
+            recent_events=recent,
+            run_dir=getattr(self.task, "_run_dir", None),
+        )
+
+    def _ai_fallback(self, error):
+        if not self._smart_recovery_active():
+            return None
+        outcome = self.try_ai_recover_obstruction(
+            expected_state="逆水寒千蛊迷阵副本或游戏主界面，无未知弹窗遮挡",
+            reason=str(error),
+        )
+        if outcome is None:
+            return None
+        if outcome.manual:
+            setattr(self.task, "_last_interruption_manual", True)
+        elif outcome.recovered:
+            notify_task_event(
+                self.task,
+                status="AI 自愈恢复",
+                detail=outcome.reason or "AI 视觉接管已恢复画面并继续执行",
+                title="刷副本 AI 自愈恢复",
+                error=False,
+                manual_stop=False,
+            )
+        return outcome
 
     def stopped(self):
         return self.task.exit_is_set() or not self.task.enabled
@@ -239,8 +516,27 @@ class OkFarmBackend:
     def _restore(self):
         self._check_cancelled()
         interaction = self.task.executor.interaction
-        if callable(getattr(interaction, "clickable", None)) and not interaction.clickable() and self.task.config.get("Auto Focus Game", True):
-            self.task._activate_game()
+        if callable(getattr(interaction, "clickable", None)) and not interaction.clickable():
+            if not self.task.config.get("Auto Focus Game", True):
+                return
+            if not self._smart_recovery_active():
+                self.task._activate_game()
+                return
+            outcome = self.smart_recovery.recover_focus(
+                task_name=str(getattr(self.task, "name", "千蛊迷阵自动刷副本")),
+                is_focused=interaction.clickable,
+                refocus_game=self._try_activate_game,
+                check_cancelled=self._is_cancelled_bool,
+                wait_fn=self._recovery_wait,
+                release_inputs=self.task._release_w,
+                allow_ai_fallback=False,
+            )
+            if outcome.recovered:
+                return
+            if outcome.manual:
+                setattr(self.task, "_last_interruption_manual", True)
+                raise FarmError("input", outcome.reason or "检测到人工操作，任务已停止")
+            raise FarmInterrupted("input", outcome.reason or "未能自动切换到逆水寒手游桌面版")
 
     def _check_input(self, recover_focus=False):
         self._check_cancelled()
@@ -412,6 +708,7 @@ class OkFarmBackend:
             raise FarmError("input_uncertain", "点击已尝试但结果不确定，停止且不重复点击") from error
 
     def _emit_click(self, x, y):
+        self.smart_recovery.record_automation_input()
         interaction = self.task.executor.interaction
         if any(cls.__name__ == "PyDirectInteraction" for cls in type(interaction).__mro__):
             # The upstream mouse.click presses/releases immediately; Unity
@@ -422,6 +719,7 @@ class OkFarmBackend:
                 time.sleep(0.12)
             finally:
                 pydirectinput.mouseUp(button="left")
+                self.smart_recovery.record_automation_input()
                 self.task._event("mouse_release", button="left")
             self._check_input()
         else:
@@ -429,11 +727,13 @@ class OkFarmBackend:
                 self.task.click(x, y)
             finally:
                 release_left_button(interaction)
+                self.smart_recovery.record_automation_input()
 
     def press(self, key):
         def operation():
             self._check_input()
             interaction = self.task.executor.interaction
+            self.smart_recovery.record_automation_input()
             self.task._event("press", key=key)
             if key == "tab":
                 self.task._health_probe_pending = True
@@ -444,6 +744,7 @@ class OkFarmBackend:
                 raise FarmError("input_uncertain", "按键已尝试但结果不确定，停止且不重复按键") from error
             finally:
                 release_key(interaction, key)
+                self.smart_recovery.record_automation_input()
         self.recovery.execute(operation)
 
     def retry_pending_action(self, attempt, delay, reason):
@@ -472,6 +773,7 @@ class OkFarmBackend:
             self.task._held = True
             self.task._held_key = key
             self.task._held_interaction = self.task.executor.interaction
+            self.smart_recovery.record_automation_input()
             self.task._event("hold", key=key, seconds=remaining)
             started = None
             try:
@@ -569,6 +871,7 @@ class OkFarmBackend:
                                     self.task._held = True
                                     self.task._held_key = "w"
                                     self.task._held_interaction = self.task.executor.interaction
+                                    self.smart_recovery.record_automation_input()
                                     self.task.send_key_down("w")
                                     stop_tapping.clear()
                                     tap_worker = threading.Thread(target=self._target_tap_loop,
@@ -611,6 +914,7 @@ class OkFarmBackend:
                 self.task._held_key = "w"
                 self.task._held_interaction = self.task.executor.interaction
                 self._target_searching = True
+                self.smart_recovery.record_automation_input()
                 self.task._event("hold", key="w", seconds=None if timeout is None else deadline - time.monotonic(), until="boss_health_detected")
                 self.task.send_key_down("w")
                 if timeout is not None:
@@ -663,11 +967,13 @@ class OkFarmBackend:
                 if now >= next_tab:
                     if stop_tapping.is_set():
                         return
+                    self.smart_recovery.record_automation_input()
                     self.task._event("press", key="tab")
                     self.task._health_probe_pending = True
                     interaction = self.task.executor.interaction
                     try:
                         self.task.send_key("tab", down_time=.12)
+                        self.smart_recovery.record_automation_input()
                     except Exception as error:
                         try:
                             release_key(interaction, "tab")
@@ -689,6 +995,7 @@ class OkFarmBackend:
     def _park_pointer(self, target):
         self._check_input()
         x, y = target.x + target.width // 2, target.y + target.height // 2
+        self.smart_recovery.record_automation_input()
         self.task.executor.interaction.move(x, y)
         self._check_input()
         self._pointer_parked = True
@@ -719,6 +1026,7 @@ class OkFarmBackend:
             self.task._held = True
             self.task._held_key = "w"
             self.task._held_interaction = self.task.executor.interaction
+            self.smart_recovery.record_automation_input()
             self.task._event("hold", key="w", seconds=remaining, until="boss_health_decreases")
             try:
                 self.task.send_key_down("w")
@@ -767,9 +1075,10 @@ class OkFarmBackend:
         labels = {"main": "等待主界面", "menu": "打开菜单", "dungeons": "选择千蛊迷阵", "detail": f"选择{team_choice}", "start_popup": "开始副本", "ready": "等待就位", "ready_transition": "确认已就位", "entering_instance": "等待实际进本", "instance": "已进入副本", "settle": "入场后等待", "boss": "等待通关", "restart": "重新开始", "restart_confirm": "确认重新挑战", "completed": "已通关"}
         labels.update({"target_lock": "持续 W 前进，每 0.5 秒 Tab 寻找血条", "approach": "向前移动并观察血量", "auto_attack": "长按自动攻击键", "combat_check": "确认战斗开始", "leave": "离开副本", "leave_confirm": "确认返回主界面", "return_main": "等待返回主界面"})
         labels.update({"revive_wait": "等待角色复活和再起保护结束", "revive_ready": "复活完成，恢复自动攻击"})
+        total = completed + self._completed_offset
         self.task.info_set("current state", labels.get(label, label))
-        self.task.info_set("completed runs", completed)
-        self.task._event("workflow", state=label, completed=completed)
+        self.task.info_set("completed runs", total)
+        self.task._event("workflow", state=label, completed=total)
         if label == "boss":
             self.task._save_frame("combat_started")
         elif label == "revive_ready":

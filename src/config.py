@@ -1,6 +1,9 @@
 import os
 from pathlib import Path
 
+from src.notifications import qq_bot_ext_options
+from src.recovery import ai_recovery_options
+
 version = "v0.1.0"
 # 不需要手动修改 version，GitHub Actions 按 tag 打包时会自动更新
 
@@ -130,6 +133,10 @@ config = {
     """,
     'version': version,
     'my_app': ['src.globals', 'Globals'],
+    'global_configs': [
+        qq_bot_ext_options,
+        ai_recovery_options,
+    ],
     'onetime_tasks': [
         ['src.automation.task_adapter', 'NshmFarmTask'],
         ['src.automation.daily_task', 'NshmDailyTask'],

@@ -12,6 +12,10 @@ from uuid import uuid4
 import numpy as np
 
 from ok import BaseTask, Logger
+from ok.task.exceptions import TaskDisabledException
+
+from src.notifications import notify_task_event
+from src.recovery import SmartRecoveryManager, get_ai_recovery_config
 
 from .daily_flow import DailyError, DailyFlow, DailyObservation, DailySettings
 from .daily_activities import (
@@ -26,6 +30,29 @@ from .native_safety import FrameUnavailable, read_native_frame, release_key, rel
 
 
 logger = Logger.get_logger(__name__)
+
+_DAILY_AI_RECOVERABLE_STATES = frozenset({
+    "page_lost", "title_timeout", "entry_timeout", "refresh_target", "daily_icon",
+    "resume_page", "activity_target", "activity_page",
+})
+
+
+def _is_daily_manual_stop(task, error=None) -> bool:
+    if getattr(task, "_last_interruption_manual", False):
+        return True
+    if isinstance(error, TaskDisabledException):
+        return True
+    if isinstance(error, (DailyError, DailyActivityError)) and getattr(error, "state", "") == "stopped":
+        return True
+    exit_fn = getattr(task, "exit_is_set", None)
+    if callable(exit_fn) and exit_fn():
+        return True
+    if not getattr(task, "enabled", True) or getattr(task, "paused", False):
+        return True
+    executor = getattr(task, "executor", None)
+    if executor is not None and getattr(executor, "paused", False):
+        return True
+    return False
 
 
 class NshmDailyTask(BaseTask):
@@ -50,6 +77,8 @@ class NshmDailyTask(BaseTask):
         self._run_dir = None
         self._last_titles = None
         self._activity_vision = None
+        self._last_interruption_manual = False
+        self._recent_events = []
 
     @property
     def project_root(self):
@@ -57,6 +86,11 @@ class NshmDailyTask(BaseTask):
 
     def _event(self, event, **details):
         logger.info(f"daily {event}: {details}")
+        recent = getattr(self, "_recent_events", None)
+        if isinstance(recent, list):
+            recent.append(f"{event}: {details}"[:160])
+            if len(recent) > 20:
+                del recent[:-20]
         if self._run_dir is not None:
             with (self._run_dir / "events.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps({"time": datetime.now().isoformat(), "event": event,
@@ -71,6 +105,8 @@ class NshmDailyTask(BaseTask):
         self._run_dir.mkdir(parents=True, exist_ok=False)
         self._last_frame = None
         self._last_titles = None
+        self._last_interruption_manual = False
+        self._recent_events = []
         self._event("start", config=dict(self.config))
         flow = None
         activities = None
@@ -87,50 +123,136 @@ class NshmDailyTask(BaseTask):
             backend = OkDailyActivityBackend(self)
             backend.activate_game()
             selection_only = self.config.get("仅筛选任务", False)
-            resume = DailyActivitiesFlow(backend, activity_settings)
-            if not resume.resume_from_current(selection_only=selection_only):
-                self._event("stopped", stage="resume")
-                return False
-            flow = DailyFlow(backend, settings or DailySettings())
-            success = flow.run()
-            self._event("selection_complete" if success else "stopped", locked=flow.locked_slots,
-                        completed_slots=flow.completed_slots, refresh_counts=flow.refresh_counts)
-            if not success:
-                return False
-            if selection_only:
-                self._save_frame("complete")
-                self.info_set("current state", "已完成卡片已保留，其余卡位已匹配")
-                self.notification("已完成卡片已保留并领奖，其余卡位已匹配目标任务", title="青崖书筛选完成",
-                                  tray=True, screenshot=False)
-                return True
-            planned = tuple(task for task in ACTIVITY_ORDER if task in flow.locked_slots.values())
-            activities = DailyActivitiesFlow(backend, activity_settings,
-                                             already_completed=len(flow.completed_slots))
-            success = activities.run(tasks=planned)
-            self._event("complete" if success else "stopped",
-                        completed=sorted(activities.completed_tasks))
-            if success:
-                self._save_frame("complete")
-                self.info_set("current state", "今日剩余日课已完成")
-                self.notification("已完成卡片已跳过，今日剩余可用卡位的日课已完成",
-                                  title="青崖书每日任务完成", tray=True, screenshot=False)
-            else:
-                self.info_set("current state", "已停止")
-                self._save_frame("stopped")
-            return success
+            while True:
+                try:
+                    resume = DailyActivitiesFlow(backend, activity_settings)
+                    if not resume.resume_from_current(selection_only=selection_only):
+                        self._event("stopped", stage="resume")
+                        notify_task_event(
+                            self,
+                            status="已手动停止",
+                            detail="任务已手动停止",
+                            title="青崖书每日任务已停止",
+                            error=False,
+                            manual_stop=True,
+                        )
+                        return False
+                    flow = DailyFlow(backend, settings or DailySettings())
+                    success = flow.run()
+                    self._event("selection_complete" if success else "stopped", locked=flow.locked_slots,
+                                completed_slots=flow.completed_slots, refresh_counts=flow.refresh_counts)
+                    if not success:
+                        notify_task_event(
+                            self,
+                            status="已手动停止",
+                            detail="任务已手动停止",
+                            title="青崖书每日任务已停止",
+                            error=False,
+                            manual_stop=True,
+                        )
+                        return False
+                    if selection_only:
+                        self._save_frame("complete")
+                        self.info_set("current state", "已完成卡片已保留，其余卡位已匹配")
+                        notify_task_event(
+                            self,
+                            status="已完成",
+                            detail="已完成卡片已保留并领奖，其余卡位已匹配目标任务",
+                            title="青崖书筛选完成",
+                            error=False,
+                            manual_stop=False,
+                        )
+                        return True
+                    planned = tuple(task for task in ACTIVITY_ORDER if task in flow.locked_slots.values())
+                    activities = DailyActivitiesFlow(backend, activity_settings,
+                                                     already_completed=len(flow.completed_slots))
+                    success = activities.run(tasks=planned)
+                    self._event("complete" if success else "stopped",
+                                completed=sorted(activities.completed_tasks))
+                    if success:
+                        self._save_frame("complete")
+                        self.info_set("current state", "今日剩余日课已完成")
+                        notify_task_event(
+                            self,
+                            status="已完成",
+                            detail="已完成卡片已跳过，今日剩余可用卡位的日课已完成",
+                            title="青崖书每日任务完成",
+                            progress=f"已完成 {len(activities.completed_tasks)} 项",
+                            error=False,
+                            manual_stop=False,
+                        )
+                    else:
+                        self.info_set("current state", "已停止")
+                        self._save_frame("stopped")
+                        notify_task_event(
+                            self,
+                            status="已手动停止",
+                            detail="任务已手动停止",
+                            title="青崖书每日任务已停止",
+                            progress=f"已完成 {len(activities.completed_tasks)} 项",
+                            error=False,
+                            manual_stop=True,
+                        )
+                    return success
+                except (DailyError, DailyActivityError) as error:
+                    ai_helper = getattr(backend, "try_ai_recover_obstruction", None)
+                    ai_active = getattr(backend, "_smart_recovery_active", None)
+                    if (
+                        not _is_daily_manual_stop(self, error)
+                        and getattr(error, "state", "") in _DAILY_AI_RECOVERABLE_STATES
+                        and callable(ai_helper)
+                        and callable(ai_active)
+                        and ai_active()
+                    ):
+                        outcome = ai_helper(
+                            expected_state="逆水寒青崖书界面、日课活动界面或主界面，无未知弹窗遮挡",
+                            reason=str(error),
+                        )
+                        if outcome is not None and outcome.recovered:
+                            notify_task_event(
+                                self,
+                                status="AI 自愈恢复",
+                                detail=outcome.reason or "AI 视觉接管已恢复画面，继续青崖书日课",
+                                title="青崖书 AI 自愈恢复",
+                                error=False,
+                                manual_stop=False,
+                            )
+                            continue
+                        if outcome is not None and outcome.manual:
+                            self._last_interruption_manual = True
+                    raise
+        except TaskDisabledException:
+            self._event("stopped", reason="manual_disabled")
+            notify_task_event(
+                self,
+                status="已手动停止",
+                detail="任务已手动停止",
+                title="青崖书每日任务已停止",
+                error=False,
+                manual_stop=True,
+            )
+            raise
         except (DailyError, DailyActivityError, ValueError, OSError) as error:
-            self._event("error", message=str(error), locked=flow.locked_slots if flow else {})
+            manual_stop = _is_daily_manual_stop(self, error)
+            self._event("error", message=str(error), locked=flow.locked_slots if flow else {}, manual_stop=manual_stop)
             self._save_frame("error")
             reason = _display_error(error)
             self.info_set("current state", "已停止：" + reason)
-            self.notification(reason, title="青崖书每日任务已停止", error=True,
-                              tray=True, screenshot=False)
+            notify_task_event(
+                self,
+                status="已手动停止" if manual_stop else "异常中断",
+                detail=reason,
+                title="青崖书每日任务已停止",
+                frame=None if manual_stop else getattr(self, "_last_frame", None),
+                error=not manual_stop,
+                manual_stop=manual_stop,
+            )
             self.disable()
             return False
 
 
 class OkDailyBackend:
-    def __init__(self, task: NshmDailyTask):
+    def __init__(self, task: NshmDailyTask, *, smart_recovery=None):
         self.task = task
         self._icon_clear_attempts = 0
         self._title_cache = {}
@@ -138,6 +260,137 @@ class OkDailyBackend:
         self.last_refresh_started = None
         self._last_completed_slots = frozenset()
         self._status_ocr_cache = {}
+        self._custom_smart_recovery = smart_recovery is not None
+        self.smart_recovery = smart_recovery or SmartRecoveryManager(event_logger=self._smart_recovery_event)
+        self._recovering_focus = False
+
+    def _smart_recovery_active(self) -> bool:
+        return self._custom_smart_recovery or (get_ai_recovery_config() is not None)
+
+    def _smart_recovery_event(self, event_name, details):
+        info_set = getattr(self.task, "info_set", None)
+        if callable(info_set):
+            if event_name == "l0_manual_focus_switch":
+                idle_sec = details.get("idle_target_sec", 0)
+                if idle_sec:
+                    info_set("current state", f"检测到人工切窗，空闲 {idle_sec:g} 秒后自动切回")
+                else:
+                    info_set("current state", "检测到人工切窗，等待手动切回游戏")
+            elif event_name == "l2_ai_start":
+                info_set("current state", f"AI 视觉接管恢复中（第 {details.get('intervention', 1)} 次）")
+        event_fn = getattr(self.task, "_event", None)
+        if callable(event_fn):
+            event_fn(event_name, **details)
+
+    def _try_activate_game(self):
+        try:
+            verify_game_target(self.task)
+        except Exception:
+            return
+        interaction = self.task.executor.interaction
+        activate_game(interaction)
+
+    def _capture_frame_for_ai(self):
+        if self.stopped():
+            return None
+        interaction = self.task.executor.interaction
+        if callable(getattr(interaction, "clickable", None)) and not interaction.clickable():
+            self._try_activate_game()
+        try:
+            frame = read_native_frame(
+                self.task,
+                lambda: None if not self.stopped() else (_ for _ in ()).throw(DailyError("stopped", "任务已停止或暂停")),
+                self.sleep,
+                lambda **details: self._smart_recovery_event("capture_retry", details),
+                attempts=2,
+            )
+        except FrameUnavailable:
+            return None
+        self.task._last_frame = frame.copy()
+        return self.task._last_frame
+
+    def _ai_execute_click(self, nx: float, ny: float):
+        if self.stopped():
+            raise DailyError("stopped", "任务已停止或暂停")
+        frame = getattr(self.task, "_last_frame", None)
+        if frame is None:
+            frame = self._capture_frame_for_ai()
+        if frame is None:
+            raise DailyError("capture", "AI 点击前无法获取游戏画面")
+        height, width = frame.shape[:2]
+        x = int(round(nx * width))
+        y = int(round(ny * height))
+        if not (0 <= x < width and 0 <= y < height):
+            raise DailyError("input", "AI 点击坐标超出游戏客户区")
+        self._smart_recovery_event("ai_click", {"x": x, "y": y, "nx": round(nx, 4), "ny": round(ny, 4)})
+        self._emit_click_point(x, y)
+
+    def _ai_execute_key(self, key: str):
+        if self.stopped():
+            raise DailyError("stopped", "任务已停止或暂停")
+        interaction = self.task.executor.interaction
+        self.smart_recovery.record_automation_input()
+        self._smart_recovery_event("ai_press", {"key": key})
+        try:
+            self.task.send_key(key, down_time=0.12)
+        finally:
+            release_key(interaction, key)
+            self.smart_recovery.record_automation_input()
+
+    def _verify_ocr(self, pattern_regex, roi):
+        if self.stopped():
+            raise DailyError("stopped", "任务已停止或暂停")
+        frame = self.task._last_frame
+        if frame is None:
+            return None
+        boxes = self.task.ocr(
+            x=roi[0], y=roi[1], to_x=roi[2], to_y=roi[3],
+            match=re.compile(pattern_regex), threshold=.65, frame=frame,
+        )
+        if not boxes:
+            return None
+        box = max(boxes, key=lambda item: item.confidence)
+        return Target(box.x, box.y, box.width, box.height, float(box.confidence), text=box.name)
+
+    def _verify_daily_resumable(self, frame) -> bool:
+        if frame is None:
+            return False
+        self.task._last_frame = frame.copy()
+        daily_vision = getattr(self.task, "_vision", None)
+        if daily_vision is not None:
+            if daily_vision.is_daily(frame):
+                return True
+            if daily_vision.is_main(frame, lambda roi: self._ocr_text(frame, roi)):
+                return True
+        main_vision = getattr(self.task, "_main_vision", None)
+        if main_vision is not None and "main" in main_vision.observe(frame).signals:
+            return True
+        activity_vision = getattr(self.task, "_activity_vision", None)
+        if activity_vision is not None:
+            obs = activity_vision.observe(frame, ocr=self._verify_ocr, native_find=self._native_feature)
+            if obs.page != "unknown":
+                return True
+        return False
+
+    def try_ai_recover_obstruction(self, *, expected_state: str, reason: str = ""):
+        if not self._smart_recovery_active():
+            return None
+        recent = list(getattr(self.task, "_recent_events", ()))
+        if reason:
+            recent.append(f"trigger: {reason}"[:160])
+        return self.smart_recovery.recover_obstruction(
+            task_name=str(getattr(self.task, "name", "青崖书自动每日任务")),
+            expected_state=expected_state,
+            capture_frame=self._capture_frame_for_ai,
+            execute_click=self._ai_execute_click,
+            execute_key=self._ai_execute_key,
+            refocus_game=self._try_activate_game,
+            verify_resumable=self._verify_daily_resumable,
+            check_cancelled=self.stopped,
+            wait_fn=self.sleep,
+            recent_events=recent,
+            run_dir=getattr(self.task, "_run_dir", None),
+        )
 
     def stopped(self):
         return (self.task.exit_is_set() or not self.task.enabled
@@ -149,7 +402,42 @@ class OkDailyBackend:
         verify_game_target(self.task)
         interaction = self.task.executor.interaction
         if callable(getattr(interaction, "clickable", None)) and not interaction.clickable():
-            raise DailyError("focus_lost", "游戏窗口失去前台焦点，任务已停止")
+            if not self._smart_recovery_active() or self._recovering_focus:
+                raise DailyError("focus_lost", "游戏窗口失去前台焦点，任务已停止")
+            self._recovering_focus = True
+            try:
+                outcome = self.smart_recovery.recover_focus(
+                    task_name=str(getattr(self.task, "name", "青崖书自动每日任务")),
+                    is_focused=interaction.clickable,
+                    refocus_game=self._try_activate_game,
+                    check_cancelled=self.stopped,
+                    wait_fn=self.sleep,
+                    expected_state="逆水寒青崖书界面、日课活动界面或主界面",
+                    capture_frame=self._capture_frame_for_ai,
+                    execute_click=self._ai_execute_click,
+                    execute_key=self._ai_execute_key,
+                    verify_resumable=self._verify_daily_resumable,
+                    recent_events=list(getattr(self.task, "_recent_events", ())),
+                    run_dir=getattr(self.task, "_run_dir", None),
+                    allow_ai_fallback=True,
+                )
+            finally:
+                self._recovering_focus = False
+            if outcome.recovered:
+                if outcome.tier == "L2_ai":
+                    notify_task_event(
+                        self.task,
+                        status="AI 自愈恢复",
+                        detail=outcome.reason or "AI 视觉接管已恢复画面，继续青崖书日课",
+                        title="青崖书 AI 自愈恢复",
+                        error=False,
+                        manual_stop=False,
+                    )
+                return
+            if outcome.manual:
+                setattr(self.task, "_last_interruption_manual", True)
+                raise DailyError("stopped", outcome.reason or "检测到人工操作，任务已停止")
+            raise DailyError("focus_lost", outcome.reason or "游戏窗口失去前台焦点，任务已停止")
 
     def activate_game(self):
         verify_game_target(self.task)
@@ -277,8 +565,14 @@ class OkDailyBackend:
 
     def press_f1(self):
         self._check_input()
+        self.smart_recovery.record_automation_input()
         self.task._event("press", key="f1")
-        self.task.send_key("f1", down_time=0.12)
+        interaction = self.task.executor.interaction
+        try:
+            self.task.send_key("f1", down_time=0.12)
+        finally:
+            release_key(interaction, "f1")
+            self.smart_recovery.record_automation_input()
 
     def click_daily_icon(self):
         frame = self._capture()
@@ -364,6 +658,24 @@ class OkDailyBackend:
         target = self.task._vision.obstruction_clear_target(frame)
         if target is None:
             self.task._event("obstruction_clear_unavailable")
+            if self._smart_recovery_active():
+                outcome = self.try_ai_recover_obstruction(
+                    expected_state="逆水寒青崖书界面或主界面，清理遮挡弹窗",
+                    reason="确定性弹窗清理未找到关闭目标",
+                )
+                if outcome is not None and outcome.recovered:
+                    notify_task_event(
+                        self.task,
+                        status="AI 自愈恢复",
+                        detail=outcome.reason or "AI 视觉接管已清理未知遮挡弹窗",
+                        title="青崖书 AI 自愈恢复",
+                        error=False,
+                        manual_stop=False,
+                    )
+                    return True
+                if outcome is not None and outcome.manual:
+                    setattr(self.task, "_last_interruption_manual", True)
+                    raise DailyError("stopped", outcome.reason or "检测到人工操作，任务已停止")
             return False
         self.task._event("clear_obstruction", x=target[0], y=target[1])
         self._click_point(*target)
@@ -371,6 +683,10 @@ class OkDailyBackend:
 
     def _click_point(self, x: int, y: int):
         self._check_input()
+        self._emit_click_point(x, y)
+
+    def _emit_click_point(self, x: int, y: int):
+        self.smart_recovery.record_automation_input()
         interaction = self.task.executor.interaction
         if any(cls.__name__ == "PyDirectInteraction" for cls in type(interaction).__mro__):
             import pydirectinput
@@ -379,11 +695,13 @@ class OkDailyBackend:
                 time.sleep(0.12)
             finally:
                 pydirectinput.mouseUp(button="left")
+                self.smart_recovery.record_automation_input()
         else:
             try:
                 self.task.click(x, y)
             finally:
                 release_left_button(interaction)
+                self.smart_recovery.record_automation_input()
 
     def sleep(self, seconds: float):
         deadline = time.monotonic() + seconds
@@ -441,8 +759,8 @@ class OkDailyActivityBackend(OkDailyBackend):
         "town_intro_dismiss": "town_intro", "town_claim": "town_scene",
     }
 
-    def __init__(self, task):
-        super().__init__(task)
+    def __init__(self, task, *, smart_recovery=None):
+        super().__init__(task, smart_recovery=smart_recovery)
         self._activity_observation = None
 
     def _activity_ocr(self, pattern_regex, roi):
@@ -486,6 +804,7 @@ class OkDailyActivityBackend(OkDailyBackend):
         if key not in {"f1", "f2", "esc", "enter"}:
             raise DailyActivityError("activity_key", "不支持的每日任务按键")
         self._check_input()
+        self.smart_recovery.record_automation_input()
         self.task._event("activity_press", key=key)
         interaction = self.task.executor.interaction
         try:
@@ -494,6 +813,7 @@ class OkDailyActivityBackend(OkDailyBackend):
         finally:
             # Key-up must survive pause/focus loss after key-down.
             release_key(interaction, key)
+            self.smart_recovery.record_automation_input()
         self._check_input()
 
     def status(self, label, completed):
