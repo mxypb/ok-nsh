@@ -18,9 +18,17 @@ from ok.util.logger import Logger
 from src.notifications.qq_notifier import encode_frame_jpeg_base64
 
 from .options import (
+    DEFAULT_AI_RECOVERY_CONFIG,
+    KEY_AI_API_KEY,
+    KEY_AI_API_URL,
+    KEY_AI_ENABLED,
+    KEY_AI_MODEL,
+    KEY_AI_PROTOCOL,
+    KEY_AI_TIMEOUT_SEC,
     PROTOCOL_AUTO,
     PROTOCOL_CHAT_COMPLETIONS,
     PROTOCOL_RESPONSES,
+    get_ai_recovery_config,
 )
 
 logger = Logger.get_logger(__name__)
@@ -83,6 +91,77 @@ class AiRecoveryResult:
     aborted_reason: str | None = None
     protocol_used: str = ""
     audit_dir: str | None = None
+    model_calls: int = 0
+
+
+_CHAT_COMPLETIONS_OPTIONAL_KEYS = ("temperature", "max_tokens", "response_format")
+_RESPONSES_OPTIONAL_KEYS = ("max_output_tokens",)
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    """Mask any accidental occurrence of the API key in user-facing or log text."""
+    result = str(text or "")
+    token = str(secret or "").strip()
+    if token and token in result:
+        result = result.replace(token, "***")
+    return result
+
+
+def _strip_optional_params(payload: dict[str, Any], protocol_key: str) -> dict[str, Any] | None:
+    """Strip optional sampling/token parameters for HTTP 400 compatibility retry."""
+    optional_keys = (
+        _RESPONSES_OPTIONAL_KEYS
+        if protocol_key == "responses"
+        else _CHAT_COMPLETIONS_OPTIONAL_KEYS
+    )
+    stripped = {key: val for key, val in payload.items() if key not in optional_keys}
+    if len(stripped) == len(payload):
+        return None
+    return stripped
+
+
+def _post_ai_json(
+    *,
+    endpoint: str,
+    protocol_key: str,
+    payload: dict[str, Any],
+    api_key: str,
+    timeout_sec: float,
+    http_post: Callable[..., Any],
+    retry_on_400: bool = True,
+) -> tuple[Any | None, int, bool, Exception | None]:
+    """POST JSON payload to an AI endpoint, retrying once without optional params on HTTP 400."""
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        response = http_post(
+            endpoint,
+            json=payload,
+            headers=headers,
+            timeout=timeout_sec,
+        )
+    except Exception as exc:
+        return None, 0, False, exc
+
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    if status_code == 400 and retry_on_400:
+        fallback_payload = _strip_optional_params(payload, protocol_key)
+        if fallback_payload is not None:
+            try:
+                response = http_post(
+                    endpoint,
+                    json=fallback_payload,
+                    headers=headers,
+                    timeout=timeout_sec,
+                )
+            except Exception as exc:
+                return None, 0, True, exc
+            status_code = int(getattr(response, "status_code", 0) or 0)
+            return response, status_code, True, None
+
+    return response, status_code, False, None
 
 
 def _sanitize_url_for_log(url: str) -> str:
@@ -179,6 +258,156 @@ def build_responses_payload(
             }
         ],
     }
+
+
+def build_chat_completions_probe_payload(model: str) -> dict[str, Any]:
+    """Build minimal low-token text-only Chat Completions connectivity probe payload."""
+    return {
+        "model": model,
+        "temperature": 0.0,
+        "max_tokens": 16,
+        "messages": [
+            {"role": "system", "content": "请仅回复 OK"},
+            {"role": "user", "content": "ping"},
+        ],
+    }
+
+
+def build_responses_probe_payload(model: str) -> dict[str, Any]:
+    """Build minimal low-token text-only Responses API connectivity probe payload."""
+    return {
+        "model": model,
+        "instructions": "请仅回复 OK",
+        "max_output_tokens": 16,
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "ping"},
+                ],
+            }
+        ],
+    }
+
+
+def _resolve_probe_timeout(raw_timeout: Any, config_timeout: Any, default: float = 20.0) -> float:
+    for candidate in (raw_timeout, config_timeout):
+        if candidate is None or isinstance(candidate, bool):
+            continue
+        try:
+            parsed = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(parsed) and parsed > 0.0:
+            return max(1.0, parsed)
+    return default
+
+
+def _format_probe_http_error(status_code: int, proto_label: str) -> str:
+    if status_code in (401, 403):
+        return f"鉴权失败（HTTP {status_code}），请检查 AI API Key 与模型权限"
+    if status_code == 404:
+        return f"接口地址不存在（HTTP 404），请检查 AI API 地址或接口协议（当前：{proto_label}）"
+    if status_code == 400:
+        return f"请求参数被拒绝（HTTP 400），请检查模型名称与接口协议（当前：{proto_label}）"
+    if status_code == 429:
+        return "请求频率超限或额度不足（HTTP 429），请稍后重试"
+    return f"AI 接口请求失败（HTTP {status_code}，协议：{proto_label}）"
+
+
+def test_ai_recovery_connection(
+    config: dict[str, Any] | None = None,
+    *,
+    http_post: Callable[..., Any] = requests.post,
+    timeout: float | None = None,
+) -> tuple[bool, str]:
+    """Probe AI fault-recovery endpoint connectivity with a minimal text-only request."""
+    merged: dict[str, Any] = dict(DEFAULT_AI_RECOVERY_CONFIG)
+    source = get_ai_recovery_config() if config is None else config
+    if isinstance(source, dict):
+        merged.update(source)
+
+    enabled = bool(merged.get(KEY_AI_ENABLED, False))
+    api_url = str(merged.get(KEY_AI_API_URL, "") or "").strip()
+    api_key = str(merged.get(KEY_AI_API_KEY, "") or "").strip()
+    model = str(merged.get(KEY_AI_MODEL, "") or "").strip()
+    protocol = str(merged.get(KEY_AI_PROTOCOL, PROTOCOL_AUTO) or PROTOCOL_AUTO).strip()
+    timeout_sec = _resolve_probe_timeout(timeout, merged.get(KEY_AI_TIMEOUT_SEC), default=20.0)
+
+    if not api_url and not model:
+        return False, "未配置 AI API 地址和模型名称，请先在「智能故障恢复」设置中填写"
+    if not api_url:
+        return False, "未配置 AI API 地址，请先在「智能故障恢复」设置中填写"
+    if not model:
+        return False, "未配置 AI 模型名称，请先在「智能故障恢复」设置中填写"
+
+    try:
+        endpoint, protocol_key = resolve_endpoint_and_protocol(api_url, protocol)
+    except ValueError as exc:
+        return False, _redact_secret(str(exc), api_key)
+
+    parsed_url = urlsplit(endpoint)
+    if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.hostname:
+        return False, "AI API 地址格式无效，需以 http:// 或 https:// 开头"
+
+    proto_label = (
+        PROTOCOL_RESPONSES if protocol_key == "responses" else PROTOCOL_CHAT_COMPLETIONS
+    )
+    payload = (
+        build_responses_probe_payload(model)
+        if protocol_key == "responses"
+        else build_chat_completions_probe_payload(model)
+    )
+
+    safe_endpoint = _sanitize_url_for_log(endpoint)
+    started = time.monotonic()
+    response, status_code, _retried, exc = _post_ai_json(
+        endpoint=endpoint,
+        protocol_key=protocol_key,
+        payload=payload,
+        api_key=api_key,
+        timeout_sec=timeout_sec,
+        http_post=http_post,
+        retry_on_400=True,
+    )
+    elapsed_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+
+    if exc is not None:
+        logger.warning(
+            f"AI 连通性检测请求异常 ({type(exc).__name__}, protocol={protocol_key}, endpoint={safe_endpoint})"
+        )
+        if isinstance(exc, requests.Timeout):
+            return False, f"AI 接口连接超时（{timeout_sec:g}s，协议：{proto_label}）"
+        return False, f"AI 接口连接异常（{type(exc).__name__}，协议：{proto_label}）"
+
+    if not (200 <= status_code < 300):
+        logger.warning(
+            f"AI 连通性检测失败 (HTTP {status_code}, protocol={protocol_key}, endpoint={safe_endpoint})"
+        )
+        return False, _redact_secret(_format_probe_http_error(status_code, proto_label), api_key)
+
+    try:
+        response_json = response.json()
+    except Exception as parse_exc:
+        logger.warning(
+            f"AI 连通性检测响应非 JSON ({type(parse_exc).__name__}, protocol={protocol_key})"
+        )
+        return False, f"AI 响应非合法 JSON（{type(parse_exc).__name__}，协议：{proto_label}）"
+
+    try:
+        extract_response_text(response_json, protocol_key)
+    except ValueError as extract_exc:
+        return False, _redact_secret(f"AI 响应格式异常：{extract_exc}", api_key)
+
+    if not enabled:
+        msg = (
+            "接口连通正常（当前 AI 兜底开关未开启，如需生效请在设置中开启）"
+            f"｜协议：{proto_label}，模型：{model}，耗时 {elapsed_ms}ms"
+        )
+        return True, _redact_secret(msg, api_key)
+
+    msg = f"接口连通正常（协议：{proto_label}，模型：{model}，耗时 {elapsed_ms}ms）"
+    return True, _redact_secret(msg, api_key)
 
 
 def extract_response_text(data: Any, protocol_key: str) -> str:
@@ -397,23 +626,20 @@ class AiFaultHealer:
         else:
             payload = build_chat_completions_payload(self._model, _SYSTEM_PROMPT, user_prompt, image_b64)
 
-        headers = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-
-        try:
-            response = self._http_post(
-                endpoint,
-                json=payload,
-                headers=headers,
-                timeout=self._timeout_sec,
-            )
-        except Exception as exc:
+        response, status_code, _retried, exc = _post_ai_json(
+            endpoint=endpoint,
+            protocol_key=protocol_key,
+            payload=payload,
+            api_key=self._api_key,
+            timeout_sec=self._timeout_sec,
+            http_post=self._http_post,
+            retry_on_400=True,
+        )
+        if exc is not None:
             logger.warning(f"AI 恢复请求异常 ({type(exc).__name__}, protocol={protocol_key})")
             return None, None, f"AI 请求异常: {type(exc).__name__}"
 
-        status_code = getattr(response, "status_code", 0)
-        if not (200 <= int(status_code or 0) < 300):
+        if not (200 <= status_code < 300):
             logger.warning(f"AI 恢复请求失败 (HTTP {status_code}, protocol={protocol_key})")
             return None, None, f"AI 请求失败: HTTP {status_code}"
 
@@ -494,6 +720,7 @@ class AiFaultHealer:
         wait_fn: Callable[[float], Any] | None = None,
         is_human_intervening: Callable[[], bool] | None = None,
         on_automation_input: Callable[[], Any] | None = None,
+        on_ai_start: Callable[[], Any] | None = None,
     ) -> AiRecoveryResult:
         """Run bounded multimodal visual recovery loop with independent task verification."""
         sleep_fn = wait_fn or time.sleep
@@ -546,16 +773,18 @@ class AiFaultHealer:
         if bool(verify_resumable(frame)):
             return AiRecoveryResult(
                 recovered=True,
-                reason="当前画面已满足原任务恢复条件",
+                reason="当前画面已满足原任务恢复条件，无需 AI 介入",
                 steps_taken=0,
                 protocol_used=protocol_key,
                 audit_dir=audit_dir_str,
+                model_calls=0,
             )
 
         session_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         actions: list[AiAction] = []
         history: list[dict[str, Any]] = []
         steps_taken = 0
+        model_calls = 0
         safe_endpoint = _sanitize_url_for_log(endpoint)
 
         for step in range(1, self._max_steps + 1):
@@ -568,6 +797,7 @@ class AiFaultHealer:
                     aborted_reason="cancelled",
                     protocol_used=protocol_key,
                     audit_dir=audit_dir_str,
+                    model_calls=model_calls,
                 )
             if is_human_intervening is not None and bool(is_human_intervening()):
                 return AiRecoveryResult(
@@ -578,6 +808,7 @@ class AiFaultHealer:
                     aborted_reason="human_input_detected",
                     protocol_used=protocol_key,
                     audit_dir=audit_dir_str,
+                    model_calls=model_calls,
                 )
 
             image_b64 = self._frame_encoder(frame)
@@ -590,6 +821,7 @@ class AiFaultHealer:
                     aborted_reason="encode_failed",
                     protocol_used=protocol_key,
                     audit_dir=audit_dir_str,
+                    model_calls=model_calls,
                 )
 
             user_prompt = self._build_user_prompt(
@@ -599,6 +831,9 @@ class AiFaultHealer:
                 recent_events=recent_events,
                 history=history,
             )
+            if model_calls == 0 and on_ai_start is not None:
+                on_ai_start()
+            model_calls += 1
             action, raw_text, error_reason = self._request_action(
                 endpoint=endpoint,
                 protocol_key=protocol_key,
@@ -630,6 +865,7 @@ class AiFaultHealer:
                     aborted_reason="guardrail_rejected",
                     protocol_used=protocol_key,
                     audit_dir=audit_dir_str,
+                    model_calls=model_calls,
                 )
 
             actions.append(action)
@@ -645,6 +881,7 @@ class AiFaultHealer:
                     aborted_reason="ai_abort",
                     protocol_used=protocol_key,
                     audit_dir=audit_dir_str,
+                    model_calls=model_calls,
                 )
 
             # Re-check cancellation and human preemption after the network call before touching input.
@@ -659,6 +896,7 @@ class AiFaultHealer:
                     aborted_reason="cancelled",
                     protocol_used=protocol_key,
                     audit_dir=audit_dir_str,
+                    model_calls=model_calls,
                 )
             if is_human_intervening is not None and bool(is_human_intervening()):
                 audit_record["status"] = "human_preempted_before_execute"
@@ -671,6 +909,7 @@ class AiFaultHealer:
                     aborted_reason="human_input_detected",
                     protocol_used=protocol_key,
                     audit_dir=audit_dir_str,
+                    model_calls=model_calls,
                 )
 
             steps_taken += 1
@@ -706,6 +945,7 @@ class AiFaultHealer:
                         aborted_reason=interrupted,
                         protocol_used=protocol_key,
                         audit_dir=audit_dir_str,
+                        model_calls=model_calls,
                     )
             elif action.action == "ready_to_resume":
                 # Never trust AI alone; verify independently on a fresh frame below.
@@ -726,6 +966,7 @@ class AiFaultHealer:
                         aborted_reason=interrupted,
                         protocol_used=protocol_key,
                         audit_dir=audit_dir_str,
+                        model_calls=model_calls,
                     )
 
             next_frame = capture_frame()
@@ -751,6 +992,7 @@ class AiFaultHealer:
                     actions=actions,
                     protocol_used=protocol_key,
                     audit_dir=audit_dir_str,
+                    model_calls=model_calls,
                 )
 
             if next_frame is None:
@@ -762,6 +1004,7 @@ class AiFaultHealer:
                     aborted_reason="frame_unavailable",
                     protocol_used=protocol_key,
                     audit_dir=audit_dir_str,
+                    model_calls=model_calls,
                 )
             frame = next_frame
 
@@ -773,4 +1016,5 @@ class AiFaultHealer:
             aborted_reason="max_steps_exceeded",
             protocol_used=protocol_key,
             audit_dir=audit_dir_str,
+            model_calls=model_calls,
         )

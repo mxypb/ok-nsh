@@ -203,15 +203,16 @@ class NshmFarmTask(BaseTask):
                             reason=str(error),
                         )
                         if outcome is not None and outcome.recovered:
-                            notify_task_event(
-                                self,
-                                status="AI 自愈恢复",
-                                detail=outcome.reason or "AI 视觉接管已恢复画面，继续当前刷本进度",
-                                title="刷副本 AI 自愈恢复",
-                                progress=f"已完成 {total_completed}/{target_runs} 场",
-                                error=False,
-                                manual_stop=False,
-                            )
+                            if outcome.tier == "L2_ai":
+                                notify_task_event(
+                                    self,
+                                    status="AI 自愈恢复",
+                                    detail=outcome.reason or "AI 视觉接管已恢复画面，继续当前刷本进度",
+                                    title="刷副本 AI 自愈恢复",
+                                    progress=f"已完成 {total_completed}/{target_runs} 场",
+                                    error=False,
+                                    manual_stop=False,
+                                )
                             remaining = target_runs - total_completed
                             if remaining <= 0:
                                 success = True
@@ -478,7 +479,7 @@ class OkFarmBackend:
             return None
         if outcome.manual:
             setattr(self.task, "_last_interruption_manual", True)
-        elif outcome.recovered:
+        elif outcome.recovered and outcome.tier == "L2_ai":
             notify_task_event(
                 self.task,
                 status="AI 自愈恢复",

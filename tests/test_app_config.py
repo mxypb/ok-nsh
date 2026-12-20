@@ -514,5 +514,356 @@ class TaskIntegrationRecoveryAndNotifyTests(unittest.TestCase):
         self.assertIs(images[0], frame)
 
 
+class ImBindTabTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls._app = QApplication.instance() or QApplication([])
+
+    def _pump_events(self, predicate, timeout: float = 2.0):
+        import time
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        self._app.processEvents()
+        return bool(predicate())
+
+    def test_custom_tabs_registered_and_importable(self):
+        from ok.core.icons import Icon
+        from ok.ui.qt.widget.CustomTab import CustomTab
+
+        custom_tabs = config.get("custom_tabs")
+        self.assertIsInstance(custom_tabs, list)
+        self.assertIn(["src.ui.im_bind_tab", "ImBindTab"], custom_tabs)
+        module = importlib.import_module("src.ui.im_bind_tab")
+        tab_cls = getattr(module, "ImBindTab", None)
+        self.assertIsNotNone(tab_cls)
+        self.assertTrue(issubclass(tab_cls, CustomTab))
+        self.assertIsInstance(tab_cls.icon, Icon)
+
+    def test_summary_formatters_never_expose_secrets(self):
+        from src.notifications.options import (
+            KEY_ENABLED,
+            KEY_MODE,
+            KEY_QQ_APP_ID,
+            KEY_QQ_CLIENT_SECRET,
+            KEY_QQ_TARGET_ID,
+            KEY_QQ_TARGET_TYPE,
+            KEY_WECHAT_BASE_URL,
+            KEY_WECHAT_BOT_TOKEN,
+            KEY_WECHAT_CONTEXT_TOKEN,
+            KEY_WECHAT_USER_ID,
+            MODE_QQ_OAUTH,
+            MODE_WECHAT_ILINK,
+            QQ_TARGET_USER,
+        )
+        from src.recovery.options import (
+            KEY_AI_API_KEY,
+            KEY_AI_API_URL,
+            KEY_AI_ENABLED,
+            KEY_AI_MODEL,
+            KEY_AI_PROTOCOL,
+            PROTOCOL_RESPONSES,
+        )
+        from src.ui.im_bind_tab import format_ai_summary, format_qq_summary, format_wechat_summary
+
+        qq_secret = "SUPER_SECRET_QQ_99887766"
+        qq_openid = "OPENID_PREFIX_ABCDEF123456"
+        qq_text = format_qq_summary(
+            {
+                KEY_ENABLED: True,
+                KEY_MODE: MODE_QQ_OAUTH,
+                KEY_QQ_APP_ID: "102030405",
+                KEY_QQ_CLIENT_SECRET: qq_secret,
+                KEY_QQ_TARGET_TYPE: QQ_TARGET_USER,
+                KEY_QQ_TARGET_ID: qq_openid,
+            }
+        )
+        self.assertIn("已生效", qq_text)
+        self.assertIn("102030405", qq_text)
+        self.assertIn("123456", qq_text)
+        self.assertNotIn(qq_secret, qq_text)
+        self.assertNotIn(qq_openid, qq_text)
+
+        wx_token = "WX_BOT_TOKEN_SECRET_XYZ999"
+        wx_ctx = "WX_CONTEXT_TOKEN_SECRET_888"
+        wx_user = "wx_user_full_identifier_987654"
+        wx_text = format_wechat_summary(
+            {
+                KEY_ENABLED: True,
+                KEY_MODE: MODE_WECHAT_ILINK,
+                KEY_WECHAT_BASE_URL: "https://ilinkai.weixin.qq.com?token=LEAK_ME",
+                KEY_WECHAT_BOT_TOKEN: wx_token,
+                KEY_WECHAT_USER_ID: wx_user,
+                KEY_WECHAT_CONTEXT_TOKEN: wx_ctx,
+            }
+        )
+        self.assertIn("已生效", wx_text)
+        self.assertIn("987654", wx_text)
+        self.assertNotIn(wx_token, wx_text)
+        self.assertNotIn(wx_ctx, wx_text)
+        self.assertNotIn(wx_user, wx_text)
+        self.assertNotIn("LEAK_ME", wx_text)
+
+        ai_key = "sk-secret-ai-key-never-display"
+        ai_text = format_ai_summary(
+            {
+                KEY_AI_ENABLED: False,
+                KEY_AI_PROTOCOL: PROTOCOL_RESPONSES,
+                KEY_AI_MODEL: "gpt-4.1",
+                KEY_AI_API_URL: "https://user:pass@api.example.com/v1/responses?api_key=URL_SECRET",
+                KEY_AI_API_KEY: ai_key,
+            }
+        )
+        self.assertIn("未开启", ai_text)
+        self.assertIn("gpt-4.1", ai_text)
+        self.assertIn("已配置", ai_text)
+        self.assertNotIn(ai_key, ai_text)
+        self.assertNotIn("URL_SECRET", ai_text)
+        self.assertNotIn("pass@", ai_text)
+
+    def test_im_bind_tab_qr_render_config_writeback_probes_and_stop(self):
+        from src.notifications import (
+            MODE_WECHAT_ILINK,
+            QrBindState,
+            STATUS_BOUND,
+            STATUS_QR_READY,
+            STATUS_WAITING_CLAIM,
+            render_qr_png_bytes,
+        )
+        from src.notifications.options import (
+            KEY_ENABLED,
+            KEY_MODE,
+            KEY_QQ_APP_ID,
+            KEY_QQ_CLIENT_SECRET,
+            KEY_QQ_TARGET_ID,
+            KEY_WECHAT_BOT_TOKEN,
+            KEY_WECHAT_CONTEXT_TOKEN,
+            KEY_WECHAT_USER_ID,
+            MODE_QQ_OAUTH,
+            QQ_TARGET_USER,
+        )
+        from src.ui.im_bind_tab import ImBindTab
+
+        class TrackingConfig(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.save_calls = 0
+
+            def save_file(self):
+                self.save_calls += 1
+
+        class FakeExitEvent:
+            def __init__(self):
+                self.bound = []
+
+            def bind_stop(self, obj):
+                self.bound.append(obj)
+
+            def unbind_stop(self, obj):
+                if obj in self.bound:
+                    self.bound.remove(obj)
+
+        qq_cfg = TrackingConfig()
+        ai_cfg = {"启用 AI 视觉故障接管": False, "AI API 地址": "https://api.example.com/v1", "AI 模型名称": "gpt-4o"}
+        fake_qq_binder = SimpleNamespace(start=Mock(), start_claim_openid=Mock(), stop=Mock())
+        fake_wx_binder = SimpleNamespace(start=Mock(), start_claim_session=Mock(), stop=Mock())
+        fake_exit = FakeExitEvent()
+
+        def fake_notify(cfg, *, mode=None):
+            return True, f"{mode} 发送成功"
+
+        def fake_ai_probe(cfg):
+            return True, "接口连通正常（当前 AI 兜底开关未开启）"
+
+        tab = ImBindTab(
+            qq_binder=fake_qq_binder,
+            wechat_binder=fake_wx_binder,
+            qq_config_getter=lambda: qq_cfg,
+            ai_config_getter=lambda: ai_cfg,
+            test_notify_fn=fake_notify,
+            test_ai_fn=fake_ai_probe,
+            exit_event=fake_exit,
+        )
+        try:
+            self.assertEqual(tab.name, "通知与自愈")
+            self.assertTrue(tab.add_after_default_tabs)
+            self.assertEqual(len(fake_exit.bound), 1)
+
+            # 1) QQ QR render -> waiting_claim -> bound writeback
+            qr_png = render_qr_png_bytes("https://q.qq.com/qqbot/openclaw/connect.html?task_id=demo")
+            tab._emit_qq_state(QrBindState(status=STATUS_QR_READY, message="请扫码", qr_png_bytes=qr_png))
+            self.assertTrue(self._pump_events(lambda: not tab.qq_qr_label.pixmap().isNull()))
+
+            tab._emit_qq_state(
+                QrBindState(
+                    status=STATUS_BOUND,
+                    message="QQ 绑定成功",
+                    credentials={
+                        "app_id": "102999888",
+                        "app_secret": "QQ_RAW_SECRET_VALUE",
+                        "target_type": QQ_TARGET_USER,
+                        "target_id": "QQ_USER_OPENID_778899",
+                    },
+                )
+            )
+            self.assertTrue(self._pump_events(lambda: qq_cfg.get(KEY_QQ_APP_ID) == "102999888"))
+            self.assertEqual(qq_cfg[KEY_QQ_CLIENT_SECRET], "QQ_RAW_SECRET_VALUE")
+            self.assertEqual(qq_cfg[KEY_QQ_TARGET_ID], "QQ_USER_OPENID_778899")
+            self.assertEqual(qq_cfg[KEY_MODE], MODE_QQ_OAUTH)
+            self.assertTrue(qq_cfg[KEY_ENABLED])
+            self.assertGreaterEqual(qq_cfg.save_calls, 1)
+            self.assertIn("102999888", tab.qq_summary_label.text())
+            self.assertIn("778899", tab.qq_summary_label.text())
+            self.assertNotIn("QQ_RAW_SECRET_VALUE", tab.qq_summary_label.text())
+
+            # 2) WeChat waiting_claim preserves active QQ mode until WeChat is fully bound
+            tab._emit_wechat_state(
+                QrBindState(
+                    status=STATUS_WAITING_CLAIM,
+                    message="请在微信发送任意消息",
+                    credentials={
+                        "base_url": "https://ilinkai.weixin.qq.com",
+                        "bot_token": "WX_SECRET_TOKEN_STEP1",
+                    },
+                )
+            )
+            self.assertTrue(self._pump_events(lambda: qq_cfg.get(KEY_WECHAT_BOT_TOKEN) == "WX_SECRET_TOKEN_STEP1"))
+            self.assertEqual(qq_cfg[KEY_MODE], MODE_QQ_OAUTH)
+
+            tab._emit_wechat_state(
+                QrBindState(
+                    status=STATUS_BOUND,
+                    message="微信绑定成功",
+                    credentials={
+                        "base_url": "https://ilinkai.weixin.qq.com",
+                        "bot_token": "WX_SECRET_TOKEN_FINAL",
+                        "from_user_id": "wx_receiver_abcdef",
+                        "context_token": "WX_CONTEXT_SECRET_FINAL",
+                    },
+                )
+            )
+            self.assertTrue(self._pump_events(lambda: qq_cfg.get(KEY_MODE) == MODE_WECHAT_ILINK))
+            self.assertEqual(qq_cfg[KEY_WECHAT_USER_ID], "wx_receiver_abcdef")
+            self.assertEqual(qq_cfg[KEY_WECHAT_CONTEXT_TOKEN], "WX_CONTEXT_SECRET_FINAL")
+            self.assertIn("abcdef", tab.wechat_summary_label.text())
+            self.assertNotIn("WX_SECRET_TOKEN_FINAL", tab.wechat_summary_label.text())
+            self.assertNotIn("WX_CONTEXT_SECRET_FINAL", tab.wechat_summary_label.text())
+
+            # 3) Background probe buttons update UI via Qt signals cleanly
+            tab.run_qq_test()
+            tab.run_wechat_test()
+            tab.run_ai_probe()
+            self.assertTrue(
+                self._pump_events(
+                    lambda: (
+                        "检测通过" in tab.qq_status_label.text()
+                        and "检测通过" in tab.wechat_status_label.text()
+                        and "检测通过" in tab.ai_status_label.text()
+                        and tab.qq_test_btn.isEnabled()
+                        and tab.wechat_test_btn.isEnabled()
+                        and tab.ai_test_btn.isEnabled()
+                    )
+                )
+            )
+        finally:
+            tab.close()
+            tab.deleteLater()
+            self._app.processEvents()
+
+        fake_qq_binder.stop.assert_called_once()
+        fake_wx_binder.stop.assert_called_once()
+        self.assertEqual(fake_exit.bound, [])
+
+    def test_im_bind_tab_default_init_claim_guards_and_real_config_persistence(self):
+        from ok.util.clazz import init_class_by_name
+        from ok.util.config import Config
+        from src.notifications import QrBindState, STATUS_BOUND
+        from src.notifications.options import (
+            KEY_QQ_APP_ID,
+            KEY_QQ_CLIENT_SECRET,
+            KEY_QQ_TARGET_ID,
+            KEY_WECHAT_BOT_TOKEN,
+            QQ_TARGET_USER,
+            qq_bot_ext_options,
+        )
+        from src.ui.im_bind_tab import ImBindTab
+
+        # Zero-arg construction matches MainWindow's init_class_by_name path.
+        default_tab = init_class_by_name("src.ui.im_bind_tab", "ImBindTab")
+        try:
+            self.assertIsInstance(default_tab, ImBindTab)
+            self.assertEqual(default_tab.name, "通知与自愈")
+        finally:
+            default_tab.close()
+            default_tab.deleteLater()
+            self._app.processEvents()
+
+        # Real ok.Config persistence + claim preconditions.
+        with tempfile.TemporaryDirectory() as tmp:
+            real_cfg = Config(
+                QQ_BOT_EXT_OPTION_NAME,
+                dict(qq_bot_ext_options.default_config),
+                folder=tmp,
+            )
+            fake_qq_binder = SimpleNamespace(start=Mock(), start_claim_openid=Mock(), stop=Mock())
+            fake_wx_binder = SimpleNamespace(start=Mock(), start_claim_session=Mock(), stop=Mock())
+            tab = ImBindTab(
+                qq_binder=fake_qq_binder,
+                wechat_binder=fake_wx_binder,
+                qq_config_getter=lambda: real_cfg,
+                ai_config_getter=lambda: {},
+            )
+            try:
+                tab.start_qq_claim()
+                fake_qq_binder.start_claim_openid.assert_not_called()
+                self.assertIn("请先完成", tab.qq_status_label.text())
+
+                tab.start_wechat_claim()
+                fake_wx_binder.start_claim_session.assert_not_called()
+                self.assertIn("请先完成", tab.wechat_status_label.text())
+
+                tab._emit_qq_state(
+                    QrBindState(
+                        status=STATUS_BOUND,
+                        message="QQ 绑定成功",
+                        credentials={
+                            "app_id": "102111222",
+                            "app_secret": "PERSIST_SECRET_123456",
+                            "target_type": QQ_TARGET_USER,
+                            "target_id": "OPENID_PERSIST_654321",
+                        },
+                    )
+                )
+                self.assertTrue(self._pump_events(lambda: real_cfg.get(KEY_QQ_APP_ID) == "102111222"))
+
+                reloaded = Config(
+                    QQ_BOT_EXT_OPTION_NAME,
+                    dict(qq_bot_ext_options.default_config),
+                    folder=tmp,
+                )
+                self.assertEqual(reloaded[KEY_QQ_APP_ID], "102111222")
+                self.assertEqual(reloaded[KEY_QQ_CLIENT_SECRET], "PERSIST_SECRET_123456")
+                self.assertEqual(reloaded[KEY_QQ_TARGET_ID], "OPENID_PERSIST_654321")
+
+                tab.start_qq_claim()
+                fake_qq_binder.start_claim_openid.assert_called_once()
+
+                real_cfg[KEY_WECHAT_BOT_TOKEN] = "WX_TOKEN_FOR_REFRESH"
+                tab.start_wechat_claim()
+                fake_wx_binder.start_claim_session.assert_called_once()
+            finally:
+                tab.close()
+                self._app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,11 +1,14 @@
-"""Extended QQ Bot senders (OneBot v11, QQ Official OAuth2, Webhook) and event bridge."""
+"""Extended QQ & WeChat Bot senders (OneBot v11, QQ Official OAuth2, WeChat iLink, Webhook) and event bridge."""
 from __future__ import annotations
 
 import base64
 import io
 import queue
+import random
 import threading
 import time
+import urllib.parse
+import uuid
 from typing import Any, Callable
 
 import cv2
@@ -29,10 +32,15 @@ from .options import (
     KEY_QQ_SANDBOX,
     KEY_QQ_TARGET_ID,
     KEY_QQ_TARGET_TYPE,
+    KEY_WECHAT_BASE_URL,
+    KEY_WECHAT_BOT_TOKEN,
+    KEY_WECHAT_CONTEXT_TOKEN,
+    KEY_WECHAT_USER_ID,
     KEY_WEBHOOK_TOKEN,
     KEY_WEBHOOK_URL,
     MODE_ONEBOT,
     MODE_QQ_OAUTH,
+    MODE_WECHAT_ILINK,
     MODE_WEBHOOK,
     ONEBOT_GROUP,
     QQ_BOT_EXT_OPTION_NAME,
@@ -44,6 +52,86 @@ from .options import (
 logger = Logger.get_logger(__name__)
 
 MANUAL_STOP_KEY = "ok_nsh_manual_stop"
+ILINK_DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
+
+
+def _validate_host_url(
+    raw_url: str | None,
+    *,
+    default_url: str | None,
+    allowed_scheme: str,
+    allowed_suffix: str,
+    field_label: str,
+    strip_path: bool = False,
+) -> str:
+    text = str(raw_url or "").strip()
+    if not text:
+        if default_url:
+            text = default_url
+        else:
+            raise ValueError(f"{field_label}不能为空")
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
+        raise ValueError(f"{field_label}包含非法空白字符")
+
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme.lower() != allowed_scheme:
+        raise ValueError(f"{field_label}仅允许 {allowed_scheme}:// 协议")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{field_label}不允许包含认证凭据")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError(f"{field_label}缺少有效主机名")
+    if host != allowed_suffix and not host.endswith(f".{allowed_suffix}"):
+        raise ValueError(f"{field_label}域名必须属于 {allowed_suffix}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field_label}端口格式无效") from exc
+    if port is not None and port != 443:
+        raise ValueError(f"{field_label}仅允许标准 443 端口")
+    if parsed.query or parsed.fragment:
+        if strip_path:
+            raise ValueError(f"{field_label}不允许附带查询参数或片段")
+    if strip_path:
+        path = parsed.path.rstrip("/")
+        return f"{allowed_scheme}://{host}{path}"
+    return text
+
+
+def validate_ilink_base_url(url: str | None) -> str:
+    """Strictly validate WeChat iLink base URL (HTTPS + weixin.qq.com) to prevent SSRF."""
+    return _validate_host_url(
+        url,
+        default_url=ILINK_DEFAULT_BASE_URL,
+        allowed_scheme="https",
+        allowed_suffix="weixin.qq.com",
+        field_label="微信 iLink 服务地址",
+        strip_path=True,
+    )
+
+
+def validate_qq_gateway_url(url: str | None) -> str:
+    """Strictly validate QQ Bot WebSocket gateway URL (WSS + qq.com) to prevent SSRF."""
+    return _validate_host_url(
+        url,
+        default_url=None,
+        allowed_scheme="wss",
+        allowed_suffix="qq.com",
+        field_label="QQ 网关地址",
+        strip_path=False,
+    )
+
+
+def build_ilink_headers(bot_token: str) -> dict[str, str]:
+    """Build standard WeChat iLink Bot API authentication headers."""
+    rand_uin = random.randint(0, 0xFFFFFFFF)
+    uin_b64 = base64.b64encode(str(rand_uin).encode("utf-8")).decode("ascii")
+    return {
+        "Content-Type": "application/json",
+        "AuthorizationType": "ilink_bot_token",
+        "Authorization": f"Bearer {str(bot_token or '').strip()}",
+        "X-WECHAT-UIN": uin_b64,
+    }
 
 
 def mask_secret(value: Any) -> str:
@@ -302,6 +390,117 @@ class QQOfficialOAuthSender:
         return False
 
 
+class WechatIlinkSender:
+    """WeChat iLink Bot HTTP sender with strict weixin.qq.com HTTPS validation."""
+
+    def __init__(self, http_post: Callable[..., Any] = requests.post, timeout: float = 15.0):
+        self._post = http_post
+        self._timeout = timeout
+
+    def send_with_reason(
+        self,
+        base_url: str,
+        bot_token: str,
+        to_user_id: str,
+        context_token: str,
+        title: str | None,
+        message: str | None,
+        images: list[Any] | None = None,
+    ) -> tuple[bool, str]:
+        try:
+            validated_base = validate_ilink_base_url(base_url)
+        except ValueError as err:
+            logger.warning(f"微信 iLink 服务地址校验失败: {err}")
+            return False, str(err)
+
+        token_clean = str(bot_token or "").strip()
+        user_clean = str(to_user_id or "").strip()
+        ctx_clean = str(context_token or "").strip()
+        if not token_clean:
+            logger.warning("微信 iLink 通知已启用但缺少 Bot Token")
+            return False, "缺少微信 iLink Bot Token，请先扫码绑定"
+        if not user_clean or not ctx_clean:
+            logger.warning("微信 iLink 通知已启用但尚未完成会话认领")
+            return False, "尚未完成微信会话认领，请用微信给机器人发送任意消息并刷新会话"
+
+        valid_images = [img for img in (images or []) if img is not None]
+        text = _format_text(title, message)
+        if valid_images:
+            suffix = f"[已本地留存 {len(valid_images)} 张故障截图]"
+            text = f"{text}\n{suffix}" if text else suffix
+        if not text:
+            return False, "通知内容为空"
+
+        payload = {
+            "base_info": {"channel_version": "2.0.0"},
+            "msg": {
+                "to_user_id": user_clean,
+                "context_token": ctx_clean,
+                "client_id": str(uuid.uuid4()),
+                "message_type": 2,
+                "message_state": 2,
+                "item_list": [
+                    {
+                        "type": 1,
+                        "text_item": {"text": text},
+                    }
+                ],
+            },
+        }
+        endpoint = f"{validated_base}/ilink/bot/sendmessage"
+        try:
+            response = self._post(
+                endpoint,
+                json=payload,
+                headers=build_ilink_headers(token_clean),
+                timeout=self._timeout,
+            )
+            status_code = getattr(response, "status_code", 0)
+            if not 200 <= status_code < 300:
+                logger.warning(f"微信 iLink 推送失败 (HTTP {status_code or 'unknown'})")
+                return False, f"微信 iLink 推送失败 (HTTP {status_code or 'unknown'})"
+
+            raw_text = getattr(response, "text", None)
+            if isinstance(raw_text, str) and not raw_text.strip():
+                return True, "发送成功"
+
+            data = response.json()
+            if isinstance(data, dict):
+                ret = data.get("ret", data.get("errcode", 0))
+                if ret not in (0, None):
+                    if ret == -14:
+                        msg = "微信会话令牌已过期 (errcode=-14)，请在微信给机器人发送任意消息并点击刷新微信会话"
+                        logger.warning("微信 iLink 推送失败 (errcode=-14，会话令牌已过期)")
+                        return False, msg
+                    logger.warning(f"微信 iLink 推送被拒绝 (ret={ret})")
+                    return False, f"微信 iLink 推送失败 (ret={ret})"
+            return True, "发送成功"
+        except Exception as exc:
+            logger.warning(f"微信 iLink 推送异常 ({type(exc).__name__})")
+            return False, f"微信 iLink 推送异常 ({type(exc).__name__})"
+
+    def send(
+        self,
+        base_url: str,
+        bot_token: str,
+        to_user_id: str,
+        context_token: str,
+        title: str | None,
+        message: str | None,
+        images: list[Any] | None = None,
+    ) -> bool:
+        ok, _ = self.send_with_reason(
+            base_url,
+            bot_token,
+            to_user_id,
+            context_token,
+            title,
+            message,
+            images,
+        )
+        return ok
+
+
 class WebhookSender:
     """Generic JSON Webhook sender for custom QQ bot bridges or relays."""
 
@@ -375,6 +574,7 @@ class QQExtNotificationBridge:
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=32)
         self._onebot = OneBotV11Sender(http_post=http_post)
         self._qq_oauth = QQOfficialOAuthSender(http_post=http_post, clock=clock)
+        self._wechat_ilink = WechatIlinkSender(http_post=http_post)
         self._webhook = WebhookSender(http_post=http_post)
         self._last_sent_at: float | None = None
         self._connected_bus = None
@@ -548,6 +748,16 @@ class QQExtNotificationBridge:
                 images,
                 sandbox=bool(cfg.get(KEY_QQ_SANDBOX, False)),
             )
+        if mode == MODE_WECHAT_ILINK:
+            return self._wechat_ilink.send(
+                cfg.get(KEY_WECHAT_BASE_URL, ILINK_DEFAULT_BASE_URL),
+                cfg.get(KEY_WECHAT_BOT_TOKEN, ""),
+                cfg.get(KEY_WECHAT_USER_ID, ""),
+                cfg.get(KEY_WECHAT_CONTEXT_TOKEN, ""),
+                title,
+                message,
+                images,
+            )
         if mode == MODE_WEBHOOK:
             return self._webhook.send(
                 cfg.get(KEY_WEBHOOK_URL, ""),
@@ -603,6 +813,182 @@ class QQExtNotificationBridge:
             with self._idle_cond:
                 self._pending = 0
                 self._idle_cond.notify_all()
+
+
+def apply_qq_bind_result(
+    config_dict: Any,
+    creds: dict[str, Any],
+    *,
+    enable: bool = True,
+    sandbox: bool | None = None,
+) -> dict[str, Any]:
+    """Write QQ Bot scan/claim credentials into config_dict (supports ok.Config auto-save).
+
+    Returns a non-sensitive summary dict safe for UI display or logging.
+    """
+    if config_dict is None or not isinstance(creds, dict):
+        raise ValueError("配置对象或 QQ 绑定凭据无效")
+
+    app_id = str(creds.get("app_id") or "").strip()
+    app_secret = str(creds.get("app_secret") or creds.get("client_secret") or "").strip()
+    target_type = str(creds.get("target_type") or "").strip()
+    target_id = str(creds.get("target_id") or "").strip()
+
+    if not target_id:
+        group_openid = str(creds.get("group_openid") or "").strip()
+        user_openid = str(creds.get("user_openid") or "").strip()
+        if group_openid:
+            target_id = group_openid
+            if not target_type:
+                target_type = QQ_TARGET_GROUP
+        elif user_openid:
+            target_id = user_openid
+            if not target_type:
+                target_type = QQ_TARGET_USER
+
+    if app_id:
+        config_dict[KEY_QQ_APP_ID] = app_id
+    if app_secret:
+        config_dict[KEY_QQ_CLIENT_SECRET] = app_secret
+    if target_type in (QQ_TARGET_CHANNEL, QQ_TARGET_GROUP, QQ_TARGET_USER):
+        config_dict[KEY_QQ_TARGET_TYPE] = target_type
+    if target_id:
+        config_dict[KEY_QQ_TARGET_ID] = target_id
+
+    effective_sandbox = sandbox if sandbox is not None else creds.get("sandbox")
+    if effective_sandbox is not None:
+        config_dict[KEY_QQ_SANDBOX] = bool(effective_sandbox)
+
+    config_dict[KEY_MODE] = MODE_QQ_OAUTH
+    if enable:
+        config_dict[KEY_ENABLED] = True
+
+    final_target_id = str(config_dict.get(KEY_QQ_TARGET_ID) or "")
+    return {
+        "mode": MODE_QQ_OAUTH,
+        "app_id": str(config_dict.get(KEY_QQ_APP_ID) or ""),
+        "target_type": str(config_dict.get(KEY_QQ_TARGET_TYPE) or ""),
+        "target_id_masked": mask_secret(final_target_id),
+        "has_secret": bool(str(config_dict.get(KEY_QQ_CLIENT_SECRET) or "").strip()),
+    }
+
+
+def apply_wechat_bind_result(
+    config_dict: Any,
+    creds: dict[str, Any],
+    *,
+    enable: bool = True,
+) -> dict[str, Any]:
+    """Write WeChat iLink scan/session credentials into config_dict (supports ok.Config auto-save).
+
+    Returns a non-sensitive summary dict safe for UI display or logging.
+    """
+    if config_dict is None or not isinstance(creds, dict):
+        raise ValueError("配置对象或微信绑定凭据无效")
+
+    raw_base_url = str(creds.get("base_url") or creds.get("baseurl") or "").strip()
+    validated_base = validate_ilink_base_url(raw_base_url or config_dict.get(KEY_WECHAT_BASE_URL))
+    bot_token = str(creds.get("bot_token") or "").strip()
+    user_id = str(
+        creds.get("to_user_id")
+        or creds.get("from_user_id")
+        or creds.get("user_id")
+        or ""
+    ).strip()
+    context_token = str(creds.get("context_token") or "").strip()
+
+    config_dict[KEY_WECHAT_BASE_URL] = validated_base
+    if bot_token:
+        config_dict[KEY_WECHAT_BOT_TOKEN] = bot_token
+    if user_id:
+        config_dict[KEY_WECHAT_USER_ID] = user_id
+    if context_token:
+        config_dict[KEY_WECHAT_CONTEXT_TOKEN] = context_token
+
+    config_dict[KEY_MODE] = MODE_WECHAT_ILINK
+    if enable:
+        config_dict[KEY_ENABLED] = True
+
+    final_user_id = str(config_dict.get(KEY_WECHAT_USER_ID) or "")
+    return {
+        "mode": MODE_WECHAT_ILINK,
+        "base_url": validated_base,
+        "user_id_masked": mask_secret(final_user_id),
+        "has_bot_token": bool(str(config_dict.get(KEY_WECHAT_BOT_TOKEN) or "").strip()),
+        "has_context_token": bool(str(config_dict.get(KEY_WECHAT_CONTEXT_TOKEN) or "").strip()),
+    }
+
+
+def send_test_notification(
+    config_dict: dict[str, Any] | None,
+    *,
+    mode: str | None = None,
+    http_post: Callable[..., Any] = requests.post,
+    timeout: float = 15.0,
+) -> tuple[bool, str]:
+    """Send a synchronous test notification for the active or specified channel mode."""
+    cfg = dict(config_dict) if isinstance(config_dict, dict) else {}
+    target_mode = str(mode or cfg.get(KEY_MODE) or MODE_ONEBOT).strip()
+    title = "ok-nsh 测试通知"
+    body = "这是一条来自 ok-nsh 的测试通知，当前推送通道配置正常。"
+
+    if target_mode == MODE_WECHAT_ILINK:
+        sender = WechatIlinkSender(http_post=http_post, timeout=timeout)
+        ok, reason = sender.send_with_reason(
+            cfg.get(KEY_WECHAT_BASE_URL, ILINK_DEFAULT_BASE_URL),
+            cfg.get(KEY_WECHAT_BOT_TOKEN, ""),
+            cfg.get(KEY_WECHAT_USER_ID, ""),
+            cfg.get(KEY_WECHAT_CONTEXT_TOKEN, ""),
+            title,
+            body,
+        )
+        return (True, "微信测试通知发送成功") if ok else (False, reason)
+
+    if target_mode == MODE_QQ_OAUTH:
+        app_id = str(cfg.get(KEY_QQ_APP_ID) or "").strip()
+        secret = str(cfg.get(KEY_QQ_CLIENT_SECRET) or "").strip()
+        target_id = str(cfg.get(KEY_QQ_TARGET_ID) or "").strip()
+        if not app_id or not secret:
+            return False, "缺少 QQ Bot AppID 或 ClientSecret，请先扫码绑定"
+        if not target_id:
+            return False, "缺少 QQ 接收目标 ID，请先完成 OpenID 认领或填写目标 ID"
+        sender = QQOfficialOAuthSender(http_post=http_post, timeout=timeout)
+        ok = sender.send(
+            app_id,
+            secret,
+            cfg.get(KEY_QQ_TARGET_TYPE, QQ_TARGET_USER),
+            target_id,
+            title,
+            body,
+            sandbox=bool(cfg.get(KEY_QQ_SANDBOX, False)),
+        )
+        return (True, "QQ 测试通知发送成功") if ok else (False, "QQ 测试通知发送失败，请检查凭据与目标 ID")
+
+    if target_mode == MODE_ONEBOT:
+        url = str(cfg.get(KEY_ONEBOT_URL) or "").strip()
+        target_id = str(cfg.get(KEY_ONEBOT_TARGET_ID) or "").strip()
+        if not url or not target_id:
+            return False, "OneBot API 地址或目标号码为空"
+        sender = OneBotV11Sender(http_post=http_post, timeout=timeout)
+        ok = sender.send(
+            url,
+            cfg.get(KEY_ONEBOT_TOKEN, ""),
+            cfg.get(KEY_ONEBOT_TARGET_TYPE, ""),
+            target_id,
+            title,
+            body,
+        )
+        return (True, "OneBot 测试通知发送成功") if ok else (False, "OneBot 测试通知发送失败")
+
+    if target_mode == MODE_WEBHOOK:
+        url = str(cfg.get(KEY_WEBHOOK_URL) or "").strip()
+        if not url:
+            return False, "Webhook 地址为空"
+        sender = WebhookSender(http_post=http_post, timeout=timeout)
+        ok = sender.send(url, cfg.get(KEY_WEBHOOK_TOKEN, ""), title, body)
+        return (True, "Webhook 测试通知发送成功") if ok else (False, "Webhook 测试通知发送失败")
+
+    return False, f"不支持的通知协议: {target_mode}"
 
 
 def get_qq_ext_config() -> dict[str, Any] | None:

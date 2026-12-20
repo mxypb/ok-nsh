@@ -1,5 +1,10 @@
 """Layered fault recovery package (L0 human intent, L1 refocus, L2 multimodal AI)."""
-from .ai_healer import AiAction, AiFaultHealer, AiRecoveryResult
+from .ai_healer import (
+    AiAction,
+    AiFaultHealer,
+    AiRecoveryResult,
+    test_ai_recovery_connection,
+)
 from .focus_guard import FocusGuard, InterruptionKind
 from .options import (
     AI_RECOVERY_OPTION_NAME,
@@ -47,6 +52,7 @@ __all__ = [
     "AiAction",
     "AiRecoveryResult",
     "AiFaultHealer",
+    "test_ai_recovery_connection",
     "RecoveryOutcome",
     "SmartRecoveryManager",
 ]

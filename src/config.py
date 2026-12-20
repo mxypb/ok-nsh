@@ -133,6 +133,9 @@ config = {
     """,
     'version': version,
     'my_app': ['src.globals', 'Globals'],
+    'custom_tabs': [
+        ['src.ui.im_bind_tab', 'ImBindTab'],
+    ],
     'global_configs': [
         qq_bot_ext_options,
         ai_recovery_options,

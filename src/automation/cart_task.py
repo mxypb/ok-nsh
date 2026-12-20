@@ -72,15 +72,16 @@ class NshmCartTask(BaseTask):
                             reason=f"cart_result={result.reason}",
                         )
                         if outcome is not None and outcome.recovered:
-                            notify_task_event(
-                                self,
-                                status="AI 自愈恢复",
-                                detail=outcome.reason or "AI 视觉接管已恢复战场画面，继续当前金戈点目标",
-                                title=self.name,
-                                progress=f"目标金戈点 {goal}",
-                                error=False,
-                                manual_stop=False,
-                            )
+                            if outcome.tier == "L2_ai":
+                                notify_task_event(
+                                    self,
+                                    status="AI 自愈恢复",
+                                    detail=outcome.reason or "AI 视觉接管已恢复战场画面，继续当前金戈点目标",
+                                    title=self.name,
+                                    progress=f"目标金戈点 {goal}",
+                                    error=False,
+                                    manual_stop=False,
+                                )
                             continue
                         if outcome is not None and outcome.manual:
                             self._last_interruption_manual = True

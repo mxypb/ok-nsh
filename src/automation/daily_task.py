@@ -209,14 +209,15 @@ class NshmDailyTask(BaseTask):
                             reason=str(error),
                         )
                         if outcome is not None and outcome.recovered:
-                            notify_task_event(
-                                self,
-                                status="AI 自愈恢复",
-                                detail=outcome.reason or "AI 视觉接管已恢复画面，继续青崖书日课",
-                                title="青崖书 AI 自愈恢复",
-                                error=False,
-                                manual_stop=False,
-                            )
+                            if outcome.tier == "L2_ai":
+                                notify_task_event(
+                                    self,
+                                    status="AI 自愈恢复",
+                                    detail=outcome.reason or "AI 视觉接管已恢复画面，继续青崖书日课",
+                                    title="青崖书 AI 自愈恢复",
+                                    error=False,
+                                    manual_stop=False,
+                                )
                             continue
                         if outcome is not None and outcome.manual:
                             self._last_interruption_manual = True
@@ -664,14 +665,15 @@ class OkDailyBackend:
                     reason="确定性弹窗清理未找到关闭目标",
                 )
                 if outcome is not None and outcome.recovered:
-                    notify_task_event(
-                        self.task,
-                        status="AI 自愈恢复",
-                        detail=outcome.reason or "AI 视觉接管已清理未知遮挡弹窗",
-                        title="青崖书 AI 自愈恢复",
-                        error=False,
-                        manual_stop=False,
-                    )
+                    if outcome.tier == "L2_ai":
+                        notify_task_event(
+                            self.task,
+                            status="AI 自愈恢复",
+                            detail=outcome.reason or "AI 视觉接管已清理未知遮挡弹窗",
+                            title="青崖书 AI 自愈恢复",
+                            error=False,
+                            manual_stop=False,
+                        )
                     return True
                 if outcome is not None and outcome.manual:
                     setattr(self.task, "_last_interruption_manual", True)

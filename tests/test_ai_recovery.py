@@ -35,6 +35,7 @@ from src.recovery import (
     SmartRecoveryManager,
     ai_recovery_options,
     get_ai_recovery_config,
+    test_ai_recovery_connection,
 )
 from src.recovery.ai_healer import (
     build_chat_completions_payload,
@@ -927,6 +928,495 @@ class TestSmartRecoveryManager(unittest.TestCase):
         self.assertFalse(res_third.recovered)
         self.assertEqual(res_third.tier, "L2_limit_reached")
         self.assertEqual(len(http_calls), 2)
+
+    def test_first_frame_already_resumable_makes_zero_model_calls_and_no_intervention_increment(self):
+        http_calls = []
+        events = []
+        guard = FocusGuard(idle_provider=lambda: 100.0)
+
+        def failing_if_called(*_args, **_kwargs):
+            http_calls.append(1)
+            raise AssertionError("首帧已可续跑时绝不应发起任何 AI HTTP 请求")
+
+        mgr = SmartRecoveryManager(
+            config_getter=lambda: {
+                KEY_AUTO_REFOCUS: True,
+                KEY_HUMAN_WINDOW_SEC: 3.0,
+                KEY_AI_ENABLED: True,
+                KEY_AI_API_URL: "https://api.example.com/v1",
+                KEY_AI_MODEL: "gpt-4o",
+                KEY_AI_MAX_INTERVENTIONS: 3,
+            },
+            focus_guard=guard,
+            healer_factory=lambda _cfg: AiFaultHealer(
+                api_url="https://api.example.com/v1",
+                api_key="sk-test",
+                model="gpt-4o",
+                settle_delay_sec=0.0,
+                http_post=failing_if_called,
+            ),
+            event_logger=lambda name, details: events.append((name, details)),
+        )
+
+        # Direct recover_obstruction: first frame passes verify_resumable
+        outcome = mgr.recover_obstruction(
+            task_name="千蛊迷阵",
+            expected_state="战斗界面",
+            capture_frame=_sample_frame,
+            execute_click=lambda _x, _y: None,
+            execute_key=lambda _k: None,
+            refocus_game=lambda: None,
+            verify_resumable=lambda _f: True,
+            check_cancelled=lambda: False,
+            wait_fn=lambda _s: None,
+        )
+        self.assertTrue(outcome.recovered)
+        self.assertEqual(outcome.tier, "L2_already_resumable")
+        self.assertNotEqual(outcome.tier, "L2_ai")
+        self.assertIsNotNone(outcome.ai_result)
+        self.assertEqual(outcome.ai_result.steps_taken, 0)
+        self.assertEqual(outcome.ai_result.model_calls, 0)
+        self.assertEqual(mgr.ai_interventions, 0)
+        self.assertEqual(http_calls, [])
+        self.assertFalse(any(name in ("l2_ai_start", "l2_ai_finish") for name, _ in events))
+
+        # recover_focus falling back to recover_obstruction when first frame is already resumable
+        focus_outcome = mgr.recover_focus(
+            task_name="八荒会战",
+            is_focused=lambda: False,
+            refocus_game=lambda: None,
+            check_cancelled=lambda: False,
+            wait_fn=lambda _s: None,
+            allow_ai_fallback=True,
+            capture_frame=_sample_frame,
+            execute_click=lambda _x, _y: None,
+            execute_key=lambda _k: None,
+            verify_resumable=lambda _f: True,
+            refocus_retries=1,
+            refocus_settle_sec=0.0,
+        )
+        self.assertTrue(focus_outcome.recovered)
+        self.assertEqual(focus_outcome.tier, "L2_already_resumable")
+        self.assertNotEqual(focus_outcome.tier, "L2_ai")
+        self.assertEqual(mgr.ai_interventions, 0)
+        self.assertEqual(http_calls, [])
+
+    def test_l1_success_human_preempt_and_frame_unavailable_never_count_ai_intervention(self):
+        http_calls = []
+        events = []
+        now = [100.0]
+        last_input = [90.0]
+        guard = FocusGuard(idle_provider=lambda: now[0] - last_input[0], clock=lambda: now[0])
+
+        def forbidden_post(*_args, **_kwargs):
+            http_calls.append(1)
+            raise AssertionError("不应调用 AI 模型")
+
+        mgr = SmartRecoveryManager(
+            config_getter=lambda: {
+                KEY_AUTO_REFOCUS: True,
+                KEY_HUMAN_WINDOW_SEC: 3.0,
+                KEY_AI_ENABLED: True,
+                KEY_AI_API_URL: "https://api.example.com/v1",
+                KEY_AI_MODEL: "gpt-4o",
+                KEY_AI_MAX_INTERVENTIONS: 3,
+            },
+            focus_guard=guard,
+            healer_factory=lambda _cfg: AiFaultHealer(
+                api_url="https://api.example.com/v1",
+                api_key="sk-test",
+                model="gpt-4o",
+                settle_delay_sec=0.0,
+                http_post=forbidden_post,
+            ),
+            event_logger=lambda name, details: events.append((name, details)),
+        )
+
+        # 1. L1 refocus succeeds
+        focused = [False]
+        l1_out = mgr.recover_focus(
+            task_name="青崖书每日",
+            is_focused=lambda: focused[0],
+            refocus_game=lambda: focused.__setitem__(0, True),
+            check_cancelled=lambda: False,
+            wait_fn=lambda _s: None,
+            allow_ai_fallback=True,
+            capture_frame=_sample_frame,
+            execute_click=lambda _x, _y: None,
+            execute_key=lambda _k: None,
+            verify_resumable=lambda _f: False,
+            refocus_settle_sec=0.0,
+        )
+        self.assertTrue(l1_out.recovered)
+        self.assertEqual(l1_out.tier, "L1_refocus")
+        self.assertEqual(mgr.ai_interventions, 0)
+
+        # 2. Frame unavailable before any model call
+        no_frame_out = mgr.recover_obstruction(
+            task_name="青崖书每日",
+            expected_state="任务面板",
+            capture_frame=lambda: None,
+            execute_click=lambda _x, _y: None,
+            execute_key=lambda _k: None,
+            refocus_game=lambda: None,
+            verify_resumable=lambda _f: False,
+            check_cancelled=lambda: False,
+            wait_fn=lambda _s: None,
+        )
+        self.assertFalse(no_frame_out.recovered)
+        self.assertEqual(no_frame_out.tier, "L2_skipped")
+        self.assertEqual(mgr.ai_interventions, 0)
+
+        # 3. Recent human input blocks AI completely
+        last_input[0] = 99.5
+        human_out = mgr.recover_obstruction(
+            task_name="青崖书每日",
+            expected_state="任务面板",
+            capture_frame=_sample_frame,
+            execute_click=lambda _x, _y: None,
+            execute_key=lambda _k: None,
+            refocus_game=lambda: None,
+            verify_resumable=lambda _f: False,
+            check_cancelled=lambda: False,
+            wait_fn=lambda _s: None,
+        )
+        self.assertFalse(human_out.recovered)
+        self.assertTrue(human_out.manual)
+        self.assertEqual(human_out.tier, "L0_human_preempt")
+        self.assertEqual(mgr.ai_interventions, 0)
+        self.assertEqual(http_calls, [])
+        self.assertFalse(any(name in ("l2_ai_start", "l2_ai_finish") for name, _ in events))
+
+
+class TestAiRecoveryConnectionProbe(unittest.TestCase):
+    def test_chat_completions_probe_success_enabled_and_disabled_notice(self):
+        requests_seen = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            requests_seen.append((url, json, headers, timeout))
+            return _FakeResponse(
+                200,
+                {"choices": [{"message": {"content": "OK"}}]},
+            )
+
+        ok_enabled, msg_enabled = test_ai_recovery_connection(
+            {
+                KEY_AI_ENABLED: True,
+                KEY_AI_PROTOCOL: PROTOCOL_CHAT_COMPLETIONS,
+                KEY_AI_API_URL: "https://api.example.com/v1",
+                KEY_AI_API_KEY: "sk-probe-secret-1",
+                KEY_AI_MODEL: "gpt-4o-mini",
+                KEY_AI_TIMEOUT_SEC: 15.0,
+            },
+            http_post=fake_post,
+        )
+        self.assertTrue(ok_enabled)
+        self.assertIn("接口连通正常", msg_enabled)
+        self.assertIn("gpt-4o-mini", msg_enabled)
+        self.assertNotIn("开关未开启", msg_enabled)
+        self.assertNotIn("sk-probe-secret-1", msg_enabled)
+        self.assertEqual(len(requests_seen), 1)
+        url, payload, headers, timeout = requests_seen[0]
+        self.assertEqual(url, "https://api.example.com/v1/chat/completions")
+        self.assertEqual(headers["Authorization"], "Bearer sk-probe-secret-1")
+        self.assertEqual(timeout, 15.0)
+        # Ensure text-only low-token probe with no image data
+        self.assertNotIn("image_url", json.dumps(payload, ensure_ascii=False))
+        self.assertEqual(payload["max_tokens"], 16)
+
+        # Disabled switch with valid URL + model still probes and adds explicit hint
+        ok_disabled, msg_disabled = test_ai_recovery_connection(
+            {
+                KEY_AI_ENABLED: False,
+                KEY_AI_PROTOCOL: PROTOCOL_AUTO,
+                KEY_AI_API_URL: "https://api.example.com/v1",
+                KEY_AI_API_KEY: "sk-probe-secret-2",
+                KEY_AI_MODEL: "gpt-4o-mini",
+            },
+            http_post=fake_post,
+            timeout=7.5,
+        )
+        self.assertTrue(ok_disabled)
+        self.assertIn(
+            "接口连通正常（当前 AI 兜底开关未开启，如需生效请在设置中开启）",
+            msg_disabled,
+        )
+        self.assertNotIn("sk-probe-secret-2", msg_disabled)
+        self.assertEqual(requests_seen[-1][3], 7.5)
+
+    def test_responses_protocol_probe_success_and_auto_detect(self):
+        requests_seen = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            requests_seen.append((url, json, headers, timeout))
+            return _FakeResponse(
+                200,
+                {
+                    "output_text": "",
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "OK"}],
+                        }
+                    ],
+                },
+            )
+
+        ok_resp, msg_resp = test_ai_recovery_connection(
+            {
+                KEY_AI_ENABLED: True,
+                KEY_AI_PROTOCOL: PROTOCOL_RESPONSES,
+                KEY_AI_API_URL: "https://api.openai.com/v1",
+                KEY_AI_API_KEY: "sk-resp-key",
+                KEY_AI_MODEL: "gpt-4.1",
+            },
+            http_post=fake_post,
+        )
+        self.assertTrue(ok_resp)
+        self.assertIn("接口连通正常", msg_resp)
+        self.assertIn(PROTOCOL_RESPONSES, msg_resp)
+        self.assertEqual(requests_seen[0][0], "https://api.openai.com/v1/responses")
+        self.assertIn("input", requests_seen[0][1])
+        self.assertNotIn("input_image", json.dumps(requests_seen[0][1], ensure_ascii=False))
+
+        # Auto-detect /responses suffix
+        ok_auto, _msg_auto = test_ai_recovery_connection(
+            {
+                KEY_AI_ENABLED: True,
+                KEY_AI_PROTOCOL: PROTOCOL_AUTO,
+                KEY_AI_API_URL: "https://api.openai.com/v1/responses",
+                KEY_AI_API_KEY: "sk-resp-key",
+                KEY_AI_MODEL: "gpt-4.1",
+            },
+            http_post=fake_post,
+        )
+        self.assertTrue(ok_auto)
+        self.assertEqual(requests_seen[1][0], "https://api.openai.com/v1/responses")
+
+    def test_chat_completions_400_retries_once_without_optional_params(self):
+        payloads_seen = []
+
+        def fake_post(_url, json=None, headers=None, timeout=None):
+            payloads_seen.append(dict(json or {}))
+            if len(payloads_seen) == 1:
+                return _FakeResponse(400, {"error": {"message": "max_tokens is not supported"}})
+            return _FakeResponse(200, {"choices": [{"message": {"content": "OK"}}]})
+
+        ok, msg = test_ai_recovery_connection(
+            {
+                KEY_AI_ENABLED: True,
+                KEY_AI_PROTOCOL: PROTOCOL_CHAT_COMPLETIONS,
+                KEY_AI_API_URL: "https://api.openai.com/v1",
+                KEY_AI_API_KEY: "sk-gpt5-secret",
+                KEY_AI_MODEL: "gpt-5",
+            },
+            http_post=fake_post,
+        )
+        self.assertTrue(ok)
+        self.assertIn("接口连通正常", msg)
+        self.assertEqual(len(payloads_seen), 2)
+        self.assertIn("max_tokens", payloads_seen[0])
+        self.assertIn("temperature", payloads_seen[0])
+        self.assertNotIn("max_tokens", payloads_seen[1])
+        self.assertNotIn("temperature", payloads_seen[1])
+        self.assertEqual(payloads_seen[1]["model"], "gpt-5")
+        self.assertIn("messages", payloads_seen[1])
+
+        # Also verify AiFaultHealer._request_action retries once on HTTP 400
+        heal_payloads = []
+
+        def fake_heal_post(_url, json=None, headers=None, timeout=None):
+            heal_payloads.append(dict(json or {}))
+            if len(heal_payloads) == 1:
+                return _FakeResponse(400, {"error": {"message": "unsupported parameter"}})
+            return _FakeResponse(
+                200,
+                {"choices": [{"message": {"content": '{"action":"press_key","key":"esc","risk_level":"safe"}'}}]},
+            )
+
+        healer = AiFaultHealer(
+            api_url="https://api.openai.com/v1",
+            api_key="sk-gpt5-secret",
+            model="gpt-5",
+            settle_delay_sec=0.0,
+            http_post=fake_heal_post,
+        )
+        done = [False]
+        heal_res = healer.heal(
+            task_name="测试",
+            expected_state="正常画面",
+            capture_frame=_sample_frame,
+            execute_click=lambda _x, _y: None,
+            execute_key=lambda _k: done.__setitem__(0, True),
+            refocus_game=lambda: None,
+            verify_resumable=lambda _f: done[0],
+            check_cancelled=lambda: False,
+            wait_fn=lambda _s: None,
+        )
+        self.assertTrue(heal_res.recovered)
+        self.assertEqual(len(heal_payloads), 2)
+        self.assertIn("max_tokens", heal_payloads[0])
+        self.assertNotIn("max_tokens", heal_payloads[1])
+        self.assertNotIn("temperature", heal_payloads[1])
+        self.assertNotIn("response_format", heal_payloads[1])
+
+    def test_missing_config_and_default_config_loader(self):
+        http_calls = []
+
+        def should_not_call(*_args, **_kwargs):
+            http_calls.append(1)
+            return _FakeResponse(200, {})
+
+        ok_both, msg_both = test_ai_recovery_connection(
+            {KEY_AI_API_URL: "", KEY_AI_MODEL: ""},
+            http_post=should_not_call,
+        )
+        self.assertFalse(ok_both)
+        self.assertIn("API 地址", msg_both)
+        self.assertIn("模型", msg_both)
+
+        ok_url, msg_url = test_ai_recovery_connection(
+            {KEY_AI_API_URL: "  ", KEY_AI_MODEL: "gpt-4o"},
+            http_post=should_not_call,
+        )
+        self.assertFalse(ok_url)
+        self.assertIn("API 地址", msg_url)
+
+        ok_model, msg_model = test_ai_recovery_connection(
+            {KEY_AI_API_URL: "https://api.example.com/v1", KEY_AI_MODEL: ""},
+            http_post=should_not_call,
+        )
+        self.assertFalse(ok_model)
+        self.assertIn("模型", msg_model)
+
+        ok_scheme, msg_scheme = test_ai_recovery_connection(
+            {KEY_AI_API_URL: "ftp://api.example.com/v1", KEY_AI_MODEL: "gpt-4o"},
+            http_post=should_not_call,
+        )
+        self.assertFalse(ok_scheme)
+        self.assertIn("http", msg_scheme)
+        self.assertEqual(http_calls, [])
+
+        # config=None falls back to get_ai_recovery_config()
+        with patch(
+            "src.recovery.ai_healer.get_ai_recovery_config",
+            return_value={
+                KEY_AI_ENABLED: True,
+                KEY_AI_API_URL: "https://api.example.com/v1",
+                KEY_AI_API_KEY: "sk-from-global",
+                KEY_AI_MODEL: "gpt-4o",
+            },
+        ):
+            ok_global, msg_global = test_ai_recovery_connection(
+                None,
+                http_post=lambda _u, **_kw: _FakeResponse(
+                    200, {"choices": [{"message": {"content": "OK"}}]}
+                ),
+            )
+        self.assertTrue(ok_global)
+        self.assertIn("gpt-4o", msg_global)
+        self.assertNotIn("sk-from-global", msg_global)
+
+    def test_probe_failures_and_secret_redaction_in_return_and_logs(self):
+        secret = "sk-never-leak-probe-987654"
+        query_token = "query-secret-token-xyz"
+        records = []
+
+        class _CaptureHandler(logging.Handler):
+            def emit(self, record):
+                records.append(self.format(record))
+
+        handler = _CaptureHandler()
+        root_logger = logging.getLogger()
+        root_logger.addHandler(handler)
+        try:
+            # 1. HTTP 401
+            ok_401, msg_401 = test_ai_recovery_connection(
+                {
+                    KEY_AI_ENABLED: True,
+                    KEY_AI_API_URL: f"https://api.example.com/v1?token={query_token}",
+                    KEY_AI_API_KEY: secret,
+                    KEY_AI_MODEL: "gpt-4o",
+                },
+                http_post=lambda _u, **_kw: _FakeResponse(401, {"error": {"message": f"bad key {secret}"}}),
+            )
+            self.assertFalse(ok_401)
+            self.assertIn("401", msg_401)
+            self.assertNotIn(secret, msg_401)
+            self.assertNotIn(query_token, msg_401)
+
+            # 2. Exception containing plaintext secret
+            def raising_post(_u, **_kw):
+                raise RuntimeError(f"connection failed with Bearer {secret}")
+
+            ok_exc, msg_exc = test_ai_recovery_connection(
+                {
+                    KEY_AI_ENABLED: True,
+                    KEY_AI_API_URL: f"https://api.example.com/v1?token={query_token}",
+                    KEY_AI_API_KEY: secret,
+                    KEY_AI_MODEL: "gpt-4o",
+                },
+                http_post=raising_post,
+            )
+            self.assertFalse(ok_exc)
+            self.assertIn("RuntimeError", msg_exc)
+            self.assertNotIn(secret, msg_exc)
+            self.assertNotIn(query_token, msg_exc)
+
+            # 3. Non-JSON response
+            ok_bad_json, msg_bad_json = test_ai_recovery_connection(
+                {
+                    KEY_AI_ENABLED: True,
+                    KEY_AI_API_URL: "https://api.example.com/v1",
+                    KEY_AI_API_KEY: secret,
+                    KEY_AI_MODEL: "gpt-4o",
+                },
+                http_post=lambda _u, **_kw: _FakeResponse(200, json_error=ValueError("bad json")),
+            )
+            self.assertFalse(ok_bad_json)
+            self.assertIn("JSON", msg_bad_json)
+            self.assertNotIn(secret, msg_bad_json)
+
+            # 4. Empty / invalid response structure
+            ok_empty, msg_empty = test_ai_recovery_connection(
+                {
+                    KEY_AI_ENABLED: True,
+                    KEY_AI_API_URL: "https://api.example.com/v1",
+                    KEY_AI_API_KEY: secret,
+                    KEY_AI_MODEL: "gpt-4o",
+                },
+                http_post=lambda _u, **_kw: _FakeResponse(200, {"choices": []}),
+            )
+            self.assertFalse(ok_empty)
+            self.assertIn("响应格式异常", msg_empty)
+            self.assertNotIn(secret, msg_empty)
+
+            # 5. Request timeout
+            import requests as _requests
+
+            def timeout_post(_u, **_kw):
+                raise _requests.Timeout(f"timed out for {secret}")
+
+            ok_timeout, msg_timeout = test_ai_recovery_connection(
+                {
+                    KEY_AI_ENABLED: True,
+                    KEY_AI_API_URL: "https://api.example.com/v1",
+                    KEY_AI_API_KEY: secret,
+                    KEY_AI_MODEL: "gpt-4o",
+                },
+                http_post=timeout_post,
+                timeout=5.0,
+            )
+            self.assertFalse(ok_timeout)
+            self.assertIn("超时", msg_timeout)
+            self.assertIn("5s", msg_timeout)
+            self.assertNotIn(secret, msg_timeout)
+        finally:
+            root_logger.removeHandler(handler)
+
+        for line in records:
+            self.assertNotIn(secret, line)
+            self.assertNotIn(query_token, line)
 
 
 if __name__ == "__main__":

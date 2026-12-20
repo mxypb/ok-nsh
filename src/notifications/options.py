@@ -7,6 +7,7 @@ QQ_BOT_EXT_OPTION_NAME = "QQ 机器人扩展通知"
 
 MODE_ONEBOT = "OneBot v11"
 MODE_QQ_OAUTH = "QQ 开放平台 (OAuth2)"
+MODE_WECHAT_ILINK = "微信 iLink (扫码)"
 MODE_WEBHOOK = "自定义 Webhook"
 
 ONEBOT_PRIVATE = "私聊"
@@ -27,6 +28,10 @@ KEY_QQ_CLIENT_SECRET = "QQ Bot ClientSecret"
 KEY_QQ_TARGET_TYPE = "QQ 开放平台目标类型"
 KEY_QQ_TARGET_ID = "QQ 开放平台目标 ID"
 KEY_QQ_SANDBOX = "使用沙箱环境"
+KEY_WECHAT_BASE_URL = "微信 iLink 服务地址"
+KEY_WECHAT_BOT_TOKEN = "微信 iLink Bot Token"
+KEY_WECHAT_USER_ID = "微信 iLink 接收用户 ID"
+KEY_WECHAT_CONTEXT_TOKEN = "微信 iLink 会话令牌"
 KEY_WEBHOOK_URL = "Webhook 地址"
 KEY_WEBHOOK_TOKEN = "Webhook Token"
 KEY_ATTACH_SCREENSHOT = "异常中断附带截图"
@@ -44,6 +49,10 @@ _DEFAULT_CONFIG = {
     KEY_QQ_TARGET_TYPE: QQ_TARGET_CHANNEL,
     KEY_QQ_TARGET_ID: "",
     KEY_QQ_SANDBOX: False,
+    KEY_WECHAT_BASE_URL: "https://ilinkai.weixin.qq.com",
+    KEY_WECHAT_BOT_TOKEN: "",
+    KEY_WECHAT_USER_ID: "",
+    KEY_WECHAT_CONTEXT_TOKEN: "",
     KEY_WEBHOOK_URL: "",
     KEY_WEBHOOK_TOKEN: "",
     KEY_ATTACH_SCREENSHOT: True,
@@ -62,7 +71,7 @@ _CONFIG_TYPE = {
     },
     KEY_MODE: {
         "type": "drop_down",
-        "options": [MODE_ONEBOT, MODE_QQ_OAUTH, MODE_WEBHOOK],
+        "options": [MODE_ONEBOT, MODE_QQ_OAUTH, MODE_WECHAT_ILINK, MODE_WEBHOOK],
         "sub_configs": {
             MODE_ONEBOT: [
                 KEY_ONEBOT_URL,
@@ -76,6 +85,12 @@ _CONFIG_TYPE = {
                 KEY_QQ_TARGET_TYPE,
                 KEY_QQ_TARGET_ID,
                 KEY_QQ_SANDBOX,
+            ],
+            MODE_WECHAT_ILINK: [
+                KEY_WECHAT_BASE_URL,
+                KEY_WECHAT_BOT_TOKEN,
+                KEY_WECHAT_USER_ID,
+                KEY_WECHAT_CONTEXT_TOKEN,
             ],
             MODE_WEBHOOK: [
                 KEY_WEBHOOK_URL,
@@ -94,13 +109,17 @@ _CONFIG_TYPE = {
         "options": [QQ_TARGET_CHANNEL, QQ_TARGET_GROUP, QQ_TARGET_USER],
     },
     KEY_QQ_TARGET_ID: {"type": "line_edit"},
+    KEY_WECHAT_BASE_URL: {"type": "line_edit", "minimum_width": 420, "maximum_width": 640},
+    KEY_WECHAT_BOT_TOKEN: {"type": "line_edit"},
+    KEY_WECHAT_USER_ID: {"type": "line_edit"},
+    KEY_WECHAT_CONTEXT_TOKEN: {"type": "line_edit"},
     KEY_WEBHOOK_URL: {"type": "line_edit", "minimum_width": 420, "maximum_width": 640},
     KEY_WEBHOOK_TOKEN: {"type": "line_edit"},
 }
 
 _CONFIG_DESCRIPTION = {
     KEY_ENABLED: "开启后在任务完成、异常中断或 AI 自愈时推送 QQ 通知（与 ok-script 原生通知并存）",
-    KEY_MODE: "选择 QQ 机器人协议：OneBot v11（NapCat/LLOneBot/Lagrange）、QQ 开放平台 OAuth2 或自定义 Webhook",
+    KEY_MODE: "选择通知协议：OneBot v11、QQ 开放平台 OAuth2、微信 iLink (扫码) 或自定义 Webhook",
     KEY_ONEBOT_URL: "OneBot v11 HTTP 服务地址，例如 http://127.0.0.1:3000",
     KEY_ONEBOT_TOKEN: "可选，OneBot HTTP Access Token（仅保存于本地 configs/，不会上传）",
     KEY_ONEBOT_TARGET_TYPE: "发送到好友私聊或 QQ 群",
@@ -110,6 +129,10 @@ _CONFIG_DESCRIPTION = {
     KEY_QQ_TARGET_TYPE: "发送目标类型：频道子频道 ID、群聊 OpenID 或单聊 OpenID",
     KEY_QQ_TARGET_ID: "对应的 channel_id / group_openid / openid",
     KEY_QQ_SANDBOX: "测试阶段使用 sandbox.api.sgroup.qq.com",
+    KEY_WECHAT_BASE_URL: "微信 iLink 网关地址（仅允许 https://*.weixin.qq.com）",
+    KEY_WECHAT_BOT_TOKEN: "扫码获取的微信 iLink Bot Token（仅保存于本地 configs/）",
+    KEY_WECHAT_USER_ID: "接收推送的微信用户 ID（扫码后发送任意消息自动认领）",
+    KEY_WECHAT_CONTEXT_TOKEN: "微信会话上下文令牌（仅保存于本地 configs/）",
     KEY_WEBHOOK_URL: "接收 JSON 通知的自定义 Webhook 地址",
     KEY_WEBHOOK_TOKEN: "可选，以 Authorization: Bearer 发送的鉴权令牌",
     KEY_ATTACH_SCREENSHOT: "异常中断时附带当前游戏画面截图（OneBot v11 与 Webhook 直接发图）",
@@ -119,7 +142,7 @@ _CONFIG_DESCRIPTION = {
 qq_bot_ext_options = ConfigOption(
     QQ_BOT_EXT_OPTION_NAME,
     dict(_DEFAULT_CONFIG),
-    description="支持 OneBot v11（私聊/群/发图）与新版 QQ 开放平台 OAuth2 机器人通知",
+    description="支持 OneBot v11、QQ 开放平台 OAuth2、微信 iLink 扫码与自定义 Webhook 推送",
     config_description=dict(_CONFIG_DESCRIPTION),
     config_type=dict(_CONFIG_TYPE),
 )

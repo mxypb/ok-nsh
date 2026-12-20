@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from pathlib import Path
 import threading
 from typing import Any, Callable
@@ -455,32 +456,107 @@ class SmartRecoveryManager:
                     reason=f"单次任务 AI 介入次数已达上限（{max_interventions} 次）",
                     manual=False,
                 )
-            self._ai_interventions += 1
-            intervention_index = self._ai_interventions
 
-        self._emit_event(
-            "l2_ai_start",
-            task_name=task_name,
-            intervention=intervention_index,
-            limit=max_interventions,
-        )
+        ai_started = False
+        intervention_index = 0
+
+        def _mark_ai_started() -> None:
+            nonlocal ai_started, intervention_index
+            if ai_started:
+                return
+            with self._lock:
+                self._ai_interventions += 1
+                intervention_index = self._ai_interventions
+            ai_started = True
+            self._emit_event(
+                "l2_ai_start",
+                task_name=task_name,
+                intervention=intervention_index,
+                limit=max_interventions,
+            )
 
         healer = self._build_healer(cfg)
-        ai_result = healer.heal(
-            task_name=task_name,
-            expected_state=expected_state,
-            capture_frame=capture_frame,
-            execute_click=execute_click,
-            execute_key=execute_key,
-            refocus_game=refocus_game,
-            verify_resumable=verify_resumable,
-            check_cancelled=check_cancelled,
-            recent_events=recent_events,
-            run_dir=run_dir,
-            wait_fn=wait_fn,
-            is_human_intervening=lambda: self.focus_guard.is_recent_human_input(human_window),
-            on_automation_input=self.focus_guard.record_automation_input,
+        heal_kwargs: dict[str, Any] = {
+            "task_name": task_name,
+            "expected_state": expected_state,
+            "capture_frame": capture_frame,
+            "execute_click": execute_click,
+            "execute_key": execute_key,
+            "refocus_game": refocus_game,
+            "verify_resumable": verify_resumable,
+            "check_cancelled": check_cancelled,
+            "recent_events": recent_events,
+            "run_dir": run_dir,
+            "wait_fn": wait_fn,
+            "is_human_intervening": lambda: self.focus_guard.is_recent_human_input(human_window),
+            "on_automation_input": self.focus_guard.record_automation_input,
+        }
+        try:
+            sig = inspect.signature(healer.heal)
+            accepts_on_ai_start = "on_ai_start" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_on_ai_start = False
+        if accepts_on_ai_start:
+            heal_kwargs["on_ai_start"] = _mark_ai_started
+
+        ai_result = healer.heal(**heal_kwargs)
+
+        actually_invoked = (
+            ai_started
+            or int(getattr(ai_result, "model_calls", 0) or 0) > 0
+            or int(getattr(ai_result, "steps_taken", 0) or 0) > 0
+            or bool(getattr(ai_result, "actions", None))
         )
+        if not actually_invoked:
+            if ai_result.recovered:
+                return RecoveryOutcome(
+                    recovered=True,
+                    kind=InterruptionKind.GAME_OBSTRUCTION,
+                    tier="L2_already_resumable",
+                    reason=ai_result.reason or "当前画面已满足原任务恢复条件，无需 AI 介入",
+                    manual=False,
+                    ai_result=ai_result,
+                )
+            if ai_result.aborted_reason == "cancelled":
+                return RecoveryOutcome(
+                    recovered=False,
+                    kind=InterruptionKind.MANUAL_STOP,
+                    tier="L0_manual_stop",
+                    reason=ai_result.reason or "任务已取消，终止 AI 故障恢复",
+                    manual=True,
+                    ai_result=ai_result,
+                )
+            if ai_result.aborted_reason == "human_input_detected":
+                return RecoveryOutcome(
+                    recovered=False,
+                    kind=InterruptionKind.MANUAL_FOCUS_SWITCH,
+                    tier="L0_human_preempt",
+                    reason=ai_result.reason or "检测到人工键鼠介入，终止 AI 故障恢复",
+                    manual=True,
+                    ai_result=ai_result,
+                )
+            if ai_result.aborted_reason == "misconfigured":
+                return RecoveryOutcome(
+                    recovered=False,
+                    kind=InterruptionKind.GAME_OBSTRUCTION,
+                    tier="L2_misconfigured",
+                    reason=ai_result.reason or "AI API 地址或模型名称未配置",
+                    manual=False,
+                    ai_result=ai_result,
+                )
+            return RecoveryOutcome(
+                recovered=False,
+                kind=InterruptionKind.GAME_OBSTRUCTION,
+                tier="L2_skipped",
+                reason=ai_result.reason or "未触发 AI 模型调用",
+                manual=False,
+                ai_result=ai_result,
+            )
+
+        if not ai_started:
+            _mark_ai_started()
 
         self._emit_event(
             "l2_ai_finish",
