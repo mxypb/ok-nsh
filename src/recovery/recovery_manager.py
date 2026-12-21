@@ -8,6 +8,7 @@ import threading
 from typing import Any, Callable
 
 from ok.util.logger import Logger
+from src.security import unprotect_secret
 
 from .ai_healer import AiFaultHealer, AiRecoveryResult
 from .focus_guard import FocusGuard, InterruptionKind
@@ -114,11 +115,14 @@ class SmartRecoveryManager:
         return merged
 
     def _build_healer(self, cfg: dict[str, Any]) -> AiFaultHealer:
+        decrypted_key = unprotect_secret(cfg.get(KEY_AI_API_KEY, ""))
         if self._healer_factory is not None:
-            return self._healer_factory(cfg)
+            resolved_cfg = dict(cfg)
+            resolved_cfg[KEY_AI_API_KEY] = decrypted_key
+            return self._healer_factory(resolved_cfg)
         return AiFaultHealer(
             api_url=str(cfg.get(KEY_AI_API_URL, "") or ""),
-            api_key=str(cfg.get(KEY_AI_API_KEY, "") or ""),
+            api_key=decrypted_key,
             model=str(cfg.get(KEY_AI_MODEL, "") or ""),
             protocol=str(cfg.get(KEY_AI_PROTOCOL, PROTOCOL_AUTO) or PROTOCOL_AUTO),
             max_steps=_safe_int(cfg.get(KEY_AI_MAX_STEPS), 5, minimum=1),

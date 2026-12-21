@@ -14,6 +14,7 @@ from .im_qr_bind import (
     encrypt_qqbot_secret,
 )
 from .options import (
+    KEY_DELETE_LOCAL_AFTER_PUSH,
     KEY_WECHAT_BASE_URL,
     KEY_WECHAT_BOT_TOKEN,
     KEY_WECHAT_CONTEXT_TOKEN,
@@ -33,6 +34,7 @@ from .qq_notifier import (
     apply_wechat_bind_result,
     build_ilink_headers,
     encode_frame_jpeg_base64,
+    encode_frame_jpeg_bytes,
     get_qq_ext_config,
     mask_secret,
     send_test_notification,
@@ -44,6 +46,7 @@ from .reporter import MANUAL_STOP_PARAM, format_task_notification, notify_task_e
 
 __all__ = [
     "ILINK_DEFAULT_BASE_URL",
+    "KEY_DELETE_LOCAL_AFTER_PUSH",
     "KEY_WECHAT_BASE_URL",
     "KEY_WECHAT_BOT_TOKEN",
     "KEY_WECHAT_CONTEXT_TOKEN",
@@ -72,6 +75,7 @@ __all__ = [
     "decode_data_image_bytes",
     "decrypt_qqbot_secret",
     "encode_frame_jpeg_base64",
+    "encode_frame_jpeg_bytes",
     "encrypt_qqbot_secret",
     "format_task_notification",
     "get_qq_ext_config",

@@ -907,6 +907,17 @@ class WechatSenderAndHelpersTests(unittest.TestCase):
         self.assertEqual(qq_bot_ext_options.default_config[KEY_WECHAT_BOT_TOKEN], "")
         self.assertEqual(qq_bot_ext_options.default_config[KEY_WECHAT_USER_ID], "")
         self.assertEqual(qq_bot_ext_options.default_config[KEY_WECHAT_CONTEXT_TOKEN], "")
+        for key in (
+            KEY_MODE,
+            KEY_WECHAT_BASE_URL,
+            KEY_WECHAT_BOT_TOKEN,
+            KEY_WECHAT_USER_ID,
+            KEY_WECHAT_CONTEXT_TOKEN,
+        ):
+            meta = qq_bot_ext_options.config_type[key]
+            self.assertEqual(meta.get("group"), "_ok_nsh_managed")
+            self.assertTrue(meta.get("hidden"))
+            self.assertNotIn("sub_configs", meta)
 
     def test_build_ilink_headers_and_wechat_sender(self):
         headers = build_ilink_headers("tok_abc")
@@ -934,8 +945,9 @@ class WechatSenderAndHelpersTests(unittest.TestCase):
             images=[frame],
         )
         self.assertTrue(ok)
-        self.assertEqual(calls[0][0], "https://ilinkai.weixin.qq.com/ilink/bot/sendmessage")
-        text_sent = calls[0][1]["msg"]["item_list"][0]["text_item"]["text"]
+        self.assertEqual(calls[0][0], "https://ilinkai.weixin.qq.com/ilink/bot/getuploadurl")
+        self.assertEqual(calls[1][0], "https://ilinkai.weixin.qq.com/ilink/bot/sendmessage")
+        text_sent = calls[1][1]["msg"]["item_list"][0]["text_item"]["text"]
         self.assertIn("异常中断", text_sent)
         self.assertIn("1 张故障截图", text_sent)
 
@@ -986,6 +998,8 @@ class WechatSenderAndHelpersTests(unittest.TestCase):
             bridge.stop()
 
     def test_apply_bind_result_and_send_test_notification(self):
+        from src.security import is_protected_secret, unprotect_secret
+
         class _ConfigLike(dict):
             def __init__(self):
                 super().__init__()
@@ -1009,7 +1023,11 @@ class WechatSenderAndHelpersTests(unittest.TestCase):
         self.assertEqual(cfg[KEY_MODE], MODE_QQ_OAUTH)
         self.assertEqual(cfg[KEY_QQ_TARGET_TYPE], QQ_TARGET_USER)
         self.assertEqual(cfg[KEY_QQ_TARGET_ID], "OPENID_ABCDEF123456")
+        self.assertTrue(is_protected_secret(cfg[KEY_QQ_CLIENT_SECRET]))
+        self.assertNotEqual(cfg[KEY_QQ_CLIENT_SECRET], "QQ_PLAIN_SECRET_NEVER_IN_SUMMARY")
+        self.assertEqual(unprotect_secret(cfg[KEY_QQ_CLIENT_SECRET]), "QQ_PLAIN_SECRET_NEVER_IN_SUMMARY")
         self.assertNotIn("QQ_PLAIN_SECRET_NEVER_IN_SUMMARY", json.dumps(qq_summary))
+        self.assertNotIn(cfg[KEY_QQ_CLIENT_SECRET], json.dumps(qq_summary))
         self.assertTrue(qq_summary["has_secret"])
         self.assertGreaterEqual(len(cfg.writes), 5)
 
@@ -1024,13 +1042,24 @@ class WechatSenderAndHelpersTests(unittest.TestCase):
         )
         self.assertEqual(cfg[KEY_MODE], MODE_WECHAT_ILINK)
         self.assertEqual(cfg[KEY_WECHAT_USER_ID], "wx_user_001122")
+        self.assertTrue(is_protected_secret(cfg[KEY_WECHAT_BOT_TOKEN]))
+        self.assertNotEqual(cfg[KEY_WECHAT_BOT_TOKEN], "WX_SECRET_BOT_TOK")
+        self.assertEqual(unprotect_secret(cfg[KEY_WECHAT_BOT_TOKEN]), "WX_SECRET_BOT_TOK")
+        self.assertTrue(is_protected_secret(cfg[KEY_WECHAT_CONTEXT_TOKEN]))
+        self.assertNotEqual(cfg[KEY_WECHAT_CONTEXT_TOKEN], "WX_SECRET_CTX_TOK")
+        self.assertEqual(unprotect_secret(cfg[KEY_WECHAT_CONTEXT_TOKEN]), "WX_SECRET_CTX_TOK")
         self.assertNotIn("WX_SECRET_BOT_TOK", json.dumps(wx_summary))
         self.assertNotIn("WX_SECRET_CTX_TOK", json.dumps(wx_summary))
+        self.assertNotIn(cfg[KEY_WECHAT_BOT_TOKEN], json.dumps(wx_summary))
+        self.assertNotIn(cfg[KEY_WECHAT_CONTEXT_TOKEN], json.dumps(wx_summary))
         self.assertTrue(wx_summary["has_bot_token"])
         self.assertTrue(wx_summary["has_context_token"])
 
-        # send_test_notification for both WeChat and explicit QQ mode override.
+        # send_test_notification for both WeChat and explicit QQ mode override decrypts stored secrets.
+        posted_calls: list[tuple[str, dict, dict]] = []
+
         def fake_post(url, *, json=None, headers=None, timeout=None):
+            posted_calls.append((url, json or {}, headers or {}))
             if url == QQOfficialOAuthSender.TOKEN_URL:
                 return _FakeResponse(200, {"access_token": "t1", "expires_in": 3600})
             return _FakeResponse(200, {"ret": 0, "status": "ok", "retcode": 0})
@@ -1038,10 +1067,15 @@ class WechatSenderAndHelpersTests(unittest.TestCase):
         ok_wx, msg_wx = send_test_notification(cfg, http_post=fake_post)
         self.assertTrue(ok_wx)
         self.assertIn("成功", msg_wx)
+        self.assertEqual(posted_calls[-1][2].get("Authorization"), "Bearer WX_SECRET_BOT_TOK")
+        self.assertEqual(posted_calls[-1][1]["msg"]["context_token"], "WX_SECRET_CTX_TOK")
 
         ok_qq, msg_qq = send_test_notification(cfg, mode=MODE_QQ_OAUTH, http_post=fake_post)
         self.assertTrue(ok_qq)
         self.assertIn("成功", msg_qq)
+        token_reqs = [c for c in posted_calls if c[0] == QQOfficialOAuthSender.TOKEN_URL]
+        self.assertEqual(len(token_reqs), 1)
+        self.assertEqual(token_reqs[0][1].get("clientSecret"), "QQ_PLAIN_SECRET_NEVER_IN_SUMMARY")
 
         # Missing fields produce clear Chinese errors without throwing.
         ok_missing, msg_missing = send_test_notification({KEY_MODE: MODE_QQ_OAUTH}, http_post=fake_post)

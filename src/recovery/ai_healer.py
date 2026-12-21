@@ -16,6 +16,7 @@ import requests
 
 from ok.util.logger import Logger
 from src.notifications.qq_notifier import encode_frame_jpeg_base64
+from src.security import unprotect_secret
 
 from .options import (
     DEFAULT_AI_RECOVERY_CONFIG,
@@ -98,12 +99,13 @@ _CHAT_COMPLETIONS_OPTIONAL_KEYS = ("temperature", "max_tokens", "response_format
 _RESPONSES_OPTIONAL_KEYS = ("max_output_tokens",)
 
 
-def _redact_secret(text: str, secret: str) -> str:
-    """Mask any accidental occurrence of the API key in user-facing or log text."""
+def _redact_secret(text: str, *secrets: str) -> str:
+    """Mask any accidental occurrence of API keys or ciphertexts in user-facing or log text."""
     result = str(text or "")
-    token = str(secret or "").strip()
-    if token and token in result:
-        result = result.replace(token, "***")
+    for secret in secrets:
+        token = str(secret or "").strip()
+        if token and token in result:
+            result = result.replace(token, "***")
     return result
 
 
@@ -329,7 +331,8 @@ def test_ai_recovery_connection(
 
     enabled = bool(merged.get(KEY_AI_ENABLED, False))
     api_url = str(merged.get(KEY_AI_API_URL, "") or "").strip()
-    api_key = str(merged.get(KEY_AI_API_KEY, "") or "").strip()
+    raw_api_key = str(merged.get(KEY_AI_API_KEY, "") or "").strip()
+    api_key = unprotect_secret(raw_api_key)
     model = str(merged.get(KEY_AI_MODEL, "") or "").strip()
     protocol = str(merged.get(KEY_AI_PROTOCOL, PROTOCOL_AUTO) or PROTOCOL_AUTO).strip()
     timeout_sec = _resolve_probe_timeout(timeout, merged.get(KEY_AI_TIMEOUT_SEC), default=20.0)
@@ -344,7 +347,7 @@ def test_ai_recovery_connection(
     try:
         endpoint, protocol_key = resolve_endpoint_and_protocol(api_url, protocol)
     except ValueError as exc:
-        return False, _redact_secret(str(exc), api_key)
+        return False, _redact_secret(str(exc), api_key, raw_api_key)
 
     parsed_url = urlsplit(endpoint)
     if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.hostname:
@@ -384,7 +387,7 @@ def test_ai_recovery_connection(
         logger.warning(
             f"AI 连通性检测失败 (HTTP {status_code}, protocol={protocol_key}, endpoint={safe_endpoint})"
         )
-        return False, _redact_secret(_format_probe_http_error(status_code, proto_label), api_key)
+        return False, _redact_secret(_format_probe_http_error(status_code, proto_label), api_key, raw_api_key)
 
     try:
         response_json = response.json()
@@ -397,17 +400,17 @@ def test_ai_recovery_connection(
     try:
         extract_response_text(response_json, protocol_key)
     except ValueError as extract_exc:
-        return False, _redact_secret(f"AI 响应格式异常：{extract_exc}", api_key)
+        return False, _redact_secret(f"AI 响应格式异常：{extract_exc}", api_key, raw_api_key)
 
     if not enabled:
         msg = (
             "接口连通正常（当前 AI 兜底开关未开启，如需生效请在设置中开启）"
             f"｜协议：{proto_label}，模型：{model}，耗时 {elapsed_ms}ms"
         )
-        return True, _redact_secret(msg, api_key)
+        return True, _redact_secret(msg, api_key, raw_api_key)
 
     msg = f"接口连通正常（协议：{proto_label}，模型：{model}，耗时 {elapsed_ms}ms）"
-    return True, _redact_secret(msg, api_key)
+    return True, _redact_secret(msg, api_key, raw_api_key)
 
 
 def extract_response_text(data: Any, protocol_key: str) -> str:
@@ -576,7 +579,7 @@ class AiFaultHealer:
         clock: Callable[[], float] = time.monotonic,
     ):
         self._api_url = str(api_url or "").strip()
-        self._api_key = str(api_key or "").strip()
+        self._api_key = unprotect_secret(api_key)
         self._model = str(model or "").strip()
         self._protocol = str(protocol or PROTOCOL_AUTO).strip()
         self._max_steps = max(1, int(max_steps))

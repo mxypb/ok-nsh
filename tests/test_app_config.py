@@ -960,62 +960,96 @@ class ImBindTabTests(unittest.TestCase):
             KEY_AI_PROTOCOL,
             PROTOCOL_RESPONSES,
         )
+        from src.security import protect_secret
         from src.ui.im_bind_tab import format_ai_summary, format_qq_summary, format_wechat_summary
 
         qq_secret = "SUPER_SECRET_QQ_99887766"
+        qq_secret_enc = protect_secret(qq_secret)
         qq_openid = "OPENID_PREFIX_ABCDEF123456"
-        qq_text = format_qq_summary(
+        for stored_secret in (qq_secret, qq_secret_enc):
+            qq_text = format_qq_summary(
+                {
+                    KEY_ENABLED: True,
+                    KEY_MODE: MODE_QQ_OAUTH,
+                    KEY_QQ_APP_ID: "102030405",
+                    KEY_QQ_CLIENT_SECRET: stored_secret,
+                    KEY_QQ_TARGET_TYPE: QQ_TARGET_USER,
+                    KEY_QQ_TARGET_ID: qq_openid,
+                }
+            )
+            self.assertIn("已生效", qq_text)
+            self.assertIn("已加密保存", qq_text)
+            self.assertIn("102030405", qq_text)
+            self.assertIn("123456", qq_text)
+            self.assertNotIn(qq_secret, qq_text)
+            self.assertNotIn(qq_secret_enc, qq_text)
+            self.assertNotIn("dpapi:v1:", qq_text)
+            self.assertNotIn(qq_openid, qq_text)
+
+        qq_corrupt = format_qq_summary(
             {
                 KEY_ENABLED: True,
                 KEY_MODE: MODE_QQ_OAUTH,
                 KEY_QQ_APP_ID: "102030405",
-                KEY_QQ_CLIENT_SECRET: qq_secret,
+                KEY_QQ_CLIENT_SECRET: "dpapi:v1:corrupted_invalid_payload",
                 KEY_QQ_TARGET_TYPE: QQ_TARGET_USER,
                 KEY_QQ_TARGET_ID: qq_openid,
             }
         )
-        self.assertIn("已生效", qq_text)
-        self.assertIn("102030405", qq_text)
-        self.assertIn("123456", qq_text)
-        self.assertNotIn(qq_secret, qq_text)
-        self.assertNotIn(qq_openid, qq_text)
+        self.assertIn("未配置", qq_corrupt)
+        self.assertNotIn("dpapi:v1:", qq_corrupt)
 
         wx_token = "WX_BOT_TOKEN_SECRET_XYZ999"
+        wx_token_enc = protect_secret(wx_token)
         wx_ctx = "WX_CONTEXT_TOKEN_SECRET_888"
+        wx_ctx_enc = protect_secret(wx_ctx)
         wx_user = "wx_user_full_identifier_987654"
-        wx_text = format_wechat_summary(
-            {
-                KEY_ENABLED: True,
-                KEY_MODE: MODE_WECHAT_ILINK,
-                KEY_WECHAT_BASE_URL: "https://ilinkai.weixin.qq.com?token=LEAK_ME",
-                KEY_WECHAT_BOT_TOKEN: wx_token,
-                KEY_WECHAT_USER_ID: wx_user,
-                KEY_WECHAT_CONTEXT_TOKEN: wx_ctx,
-            }
-        )
-        self.assertIn("已生效", wx_text)
-        self.assertIn("987654", wx_text)
-        self.assertNotIn(wx_token, wx_text)
-        self.assertNotIn(wx_ctx, wx_text)
-        self.assertNotIn(wx_user, wx_text)
-        self.assertNotIn("LEAK_ME", wx_text)
+        for stored_bot, stored_ctx in ((wx_token, wx_ctx), (wx_token_enc, wx_ctx_enc)):
+            wx_text = format_wechat_summary(
+                {
+                    KEY_ENABLED: True,
+                    KEY_MODE: MODE_WECHAT_ILINK,
+                    KEY_WECHAT_BASE_URL: "https://ilinkai.weixin.qq.com?token=LEAK_ME",
+                    KEY_WECHAT_BOT_TOKEN: stored_bot,
+                    KEY_WECHAT_USER_ID: wx_user,
+                    KEY_WECHAT_CONTEXT_TOKEN: stored_ctx,
+                }
+            )
+            self.assertIn("已生效", wx_text)
+            self.assertIn("已加密保存", wx_text)
+            self.assertIn("987654", wx_text)
+            self.assertNotIn(wx_token, wx_text)
+            self.assertNotIn(wx_token_enc, wx_text)
+            self.assertNotIn(wx_ctx, wx_text)
+            self.assertNotIn(wx_ctx_enc, wx_text)
+            self.assertNotIn("dpapi:v1:", wx_text)
+            self.assertNotIn(wx_user, wx_text)
+            self.assertNotIn("LEAK_ME", wx_text)
 
         ai_key = "sk-secret-ai-key-never-display"
-        ai_text = format_ai_summary(
-            {
-                KEY_AI_ENABLED: False,
-                KEY_AI_PROTOCOL: PROTOCOL_RESPONSES,
-                KEY_AI_MODEL: "gpt-4.1",
-                KEY_AI_API_URL: "https://user:pass@api.example.com/v1/responses?api_key=URL_SECRET",
-                KEY_AI_API_KEY: ai_key,
-            }
-        )
-        self.assertIn("未开启", ai_text)
-        self.assertIn("gpt-4.1", ai_text)
-        self.assertIn("已配置", ai_text)
-        self.assertNotIn(ai_key, ai_text)
-        self.assertNotIn("URL_SECRET", ai_text)
-        self.assertNotIn("pass@", ai_text)
+        ai_key_enc = protect_secret(ai_key)
+        for stored_key in (ai_key, ai_key_enc):
+            ai_text = format_ai_summary(
+                {
+                    KEY_AI_ENABLED: False,
+                    KEY_AI_PROTOCOL: PROTOCOL_RESPONSES,
+                    KEY_AI_MODEL: "gpt-4.1",
+                    KEY_AI_API_URL: "https://user:pass@api.example.com/v1/responses?api_key=URL_SECRET",
+                    KEY_AI_API_KEY: stored_key,
+                }
+            )
+            self.assertIn("未开启", ai_text)
+            self.assertIn("gpt-4.1", ai_text)
+            self.assertIn("已加密保存", ai_text)
+            self.assertNotIn(ai_key, ai_text)
+            self.assertNotIn(ai_key_enc, ai_text)
+            self.assertNotIn("dpapi:v1:", ai_text)
+            self.assertNotIn("URL_SECRET", ai_text)
+            self.assertNotIn("pass@", ai_text)
+
+        ai_corrupt = format_ai_summary({KEY_AI_API_KEY: "dpapi:v1:corrupted_ai_key"})
+        self.assertIn("未配置", ai_corrupt)
+        self.assertNotIn("dpapi:v1:", ai_corrupt)
 
     def test_im_bind_tab_qr_render_config_writeback_probes_and_stop(self):
         from src.notifications import (
@@ -1038,6 +1072,7 @@ class ImBindTabTests(unittest.TestCase):
             MODE_QQ_OAUTH,
             QQ_TARGET_USER,
         )
+        from src.security import is_protected_secret, unprotect_secret
         from src.ui.im_bind_tab import ImBindTab
 
         class TrackingConfig(dict):
@@ -1103,14 +1138,22 @@ class ImBindTabTests(unittest.TestCase):
                 )
             )
             self.assertTrue(self._pump_events(lambda: qq_cfg.get(KEY_QQ_APP_ID) == "102999888"))
-            self.assertEqual(qq_cfg[KEY_QQ_CLIENT_SECRET], "QQ_RAW_SECRET_VALUE")
+            self.assertTrue(is_protected_secret(qq_cfg[KEY_QQ_CLIENT_SECRET]))
+            self.assertNotEqual(qq_cfg[KEY_QQ_CLIENT_SECRET], "QQ_RAW_SECRET_VALUE")
+            self.assertEqual(unprotect_secret(qq_cfg[KEY_QQ_CLIENT_SECRET]), "QQ_RAW_SECRET_VALUE")
             self.assertEqual(qq_cfg[KEY_QQ_TARGET_ID], "QQ_USER_OPENID_778899")
             self.assertEqual(qq_cfg[KEY_MODE], MODE_QQ_OAUTH)
             self.assertTrue(qq_cfg[KEY_ENABLED])
             self.assertGreaterEqual(qq_cfg.save_calls, 1)
             self.assertIn("102999888", tab.qq_summary_label.text())
+            self.assertIn("已加密保存", tab.qq_summary_label.text())
             self.assertIn("778899", tab.qq_summary_label.text())
+            self.assertEqual(tab.qq_app_id_input.text(), "102999888")
+            self.assertEqual(tab.qq_target_id_input.text(), "QQ_USER_OPENID_778899")
+            self.assertEqual(tab.qq_secret_input.text(), "")
+            self.assertIn("已加密保存", tab.qq_secret_input.placeholderText())
             self.assertNotIn("QQ_RAW_SECRET_VALUE", tab.qq_summary_label.text())
+            self.assertNotIn(qq_cfg[KEY_QQ_CLIENT_SECRET], tab.qq_summary_label.text())
 
             # 2) WeChat waiting_claim preserves active QQ mode until WeChat is fully bound
             tab._emit_wechat_state(
@@ -1123,7 +1166,13 @@ class ImBindTabTests(unittest.TestCase):
                     },
                 )
             )
-            self.assertTrue(self._pump_events(lambda: qq_cfg.get(KEY_WECHAT_BOT_TOKEN) == "WX_SECRET_TOKEN_STEP1"))
+            self.assertTrue(
+                self._pump_events(
+                    lambda: is_protected_secret(qq_cfg.get(KEY_WECHAT_BOT_TOKEN))
+                    and unprotect_secret(qq_cfg.get(KEY_WECHAT_BOT_TOKEN)) == "WX_SECRET_TOKEN_STEP1"
+                )
+            )
+            self.assertNotEqual(qq_cfg[KEY_WECHAT_BOT_TOKEN], "WX_SECRET_TOKEN_STEP1")
             self.assertEqual(qq_cfg[KEY_MODE], MODE_QQ_OAUTH)
 
             tab._emit_wechat_state(
@@ -1140,12 +1189,25 @@ class ImBindTabTests(unittest.TestCase):
             )
             self.assertTrue(self._pump_events(lambda: qq_cfg.get(KEY_MODE) == MODE_WECHAT_ILINK))
             self.assertEqual(qq_cfg[KEY_WECHAT_USER_ID], "wx_receiver_abcdef")
-            self.assertEqual(qq_cfg[KEY_WECHAT_CONTEXT_TOKEN], "WX_CONTEXT_SECRET_FINAL")
+            self.assertEqual(tab.wechat_user_id_input.text(), "wx_receiver_abcdef")
+            self.assertEqual(tab.wechat_bot_token_input.text(), "")
+            self.assertEqual(tab.wechat_context_token_input.text(), "")
+            self.assertIn("已加密保存", tab.wechat_bot_token_input.placeholderText())
+            self.assertIn("已加密保存", tab.wechat_context_token_input.placeholderText())
+            self.assertTrue(is_protected_secret(qq_cfg[KEY_WECHAT_BOT_TOKEN]))
+            self.assertNotEqual(qq_cfg[KEY_WECHAT_BOT_TOKEN], "WX_SECRET_TOKEN_FINAL")
+            self.assertEqual(unprotect_secret(qq_cfg[KEY_WECHAT_BOT_TOKEN]), "WX_SECRET_TOKEN_FINAL")
+            self.assertTrue(is_protected_secret(qq_cfg[KEY_WECHAT_CONTEXT_TOKEN]))
+            self.assertNotEqual(qq_cfg[KEY_WECHAT_CONTEXT_TOKEN], "WX_CONTEXT_SECRET_FINAL")
+            self.assertEqual(unprotect_secret(qq_cfg[KEY_WECHAT_CONTEXT_TOKEN]), "WX_CONTEXT_SECRET_FINAL")
             self.assertIn("abcdef", tab.wechat_summary_label.text())
+            self.assertIn("已加密保存", tab.wechat_summary_label.text())
             self.assertNotIn("WX_SECRET_TOKEN_FINAL", tab.wechat_summary_label.text())
             self.assertNotIn("WX_CONTEXT_SECRET_FINAL", tab.wechat_summary_label.text())
+            self.assertNotIn(qq_cfg[KEY_WECHAT_BOT_TOKEN], tab.wechat_summary_label.text())
+            self.assertNotIn(qq_cfg[KEY_WECHAT_CONTEXT_TOKEN], tab.wechat_summary_label.text())
 
-            # 3) Background probe buttons update UI via Qt signals cleanly
+            # 3) Unified & compatibility probe helpers update UI via Qt signals cleanly
             tab.run_qq_test()
             tab.run_wechat_test()
             tab.run_ai_probe()
@@ -1154,9 +1216,9 @@ class ImBindTabTests(unittest.TestCase):
                     lambda: (
                         "检测通过" in tab.qq_status_label.text()
                         and "检测通过" in tab.wechat_status_label.text()
+                        and "检测通过" in tab.notify_test_status_label.text()
                         and "检测通过" in tab.ai_status_label.text()
-                        and tab.qq_test_btn.isEnabled()
-                        and tab.wechat_test_btn.isEnabled()
+                        and tab.notify_test_btn.isEnabled()
                         and tab.ai_test_btn.isEnabled()
                     )
                 )
@@ -1182,6 +1244,7 @@ class ImBindTabTests(unittest.TestCase):
             QQ_TARGET_USER,
             qq_bot_ext_options,
         )
+        from src.security import is_protected_secret, protect_secret, unprotect_secret
         from src.ui.im_bind_tab import ImBindTab
 
         # Zero-arg construction matches MainWindow's init_class_by_name path.
@@ -1238,18 +1301,525 @@ class ImBindTabTests(unittest.TestCase):
                     folder=tmp,
                 )
                 self.assertEqual(reloaded[KEY_QQ_APP_ID], "102111222")
-                self.assertEqual(reloaded[KEY_QQ_CLIENT_SECRET], "PERSIST_SECRET_123456")
+                self.assertTrue(is_protected_secret(reloaded[KEY_QQ_CLIENT_SECRET]))
+                self.assertNotEqual(reloaded[KEY_QQ_CLIENT_SECRET], "PERSIST_SECRET_123456")
+                self.assertEqual(unprotect_secret(reloaded[KEY_QQ_CLIENT_SECRET]), "PERSIST_SECRET_123456")
                 self.assertEqual(reloaded[KEY_QQ_TARGET_ID], "OPENID_PERSIST_654321")
+                disk_raw = (Path(tmp) / f"{QQ_BOT_EXT_OPTION_NAME}.json").read_text(encoding="utf-8")
+                self.assertNotIn("PERSIST_SECRET_123456", disk_raw)
+                self.assertIn("dpapi:v1:", disk_raw)
 
                 tab.start_qq_claim()
                 fake_qq_binder.start_claim_openid.assert_called_once()
+                self.assertEqual(
+                    fake_qq_binder.start_claim_openid.call_args.args[:2],
+                    ("102111222", "PERSIST_SECRET_123456"),
+                )
 
-                real_cfg[KEY_WECHAT_BOT_TOKEN] = "WX_TOKEN_FOR_REFRESH"
+                real_cfg[KEY_WECHAT_BOT_TOKEN] = protect_secret("WX_TOKEN_FOR_REFRESH")
                 tab.start_wechat_claim()
                 fake_wx_binder.start_claim_session.assert_called_once()
+                self.assertEqual(
+                    fake_wx_binder.start_claim_session.call_args.args[0],
+                    "WX_TOKEN_FOR_REFRESH",
+                )
             finally:
                 tab.close()
                 self._app.processEvents()
+
+    def test_im_bind_tab_password_mask_secret_save_clear_and_auto_migration(self):
+        from PySide6.QtWidgets import QFormLayout, QLineEdit
+        from ok.util.config import Config
+        from src.notifications.options import (
+            KEY_ATTACH_SCREENSHOT,
+            KEY_DELETE_LOCAL_AFTER_PUSH,
+            KEY_ENABLED,
+            KEY_IGNORE_MANUAL_STOP,
+            KEY_MODE,
+            KEY_ONEBOT_TARGET_ID,
+            KEY_ONEBOT_TARGET_TYPE,
+            KEY_ONEBOT_TOKEN,
+            KEY_ONEBOT_URL,
+            KEY_QQ_APP_ID,
+            KEY_QQ_CLIENT_SECRET,
+            KEY_QQ_SANDBOX,
+            KEY_QQ_TARGET_ID,
+            KEY_QQ_TARGET_TYPE,
+            KEY_WECHAT_BASE_URL,
+            KEY_WECHAT_BOT_TOKEN,
+            KEY_WECHAT_CONTEXT_TOKEN,
+            KEY_WECHAT_USER_ID,
+            KEY_WEBHOOK_TOKEN,
+            KEY_WEBHOOK_URL,
+            MODE_ONEBOT,
+            MODE_QQ_OAUTH,
+            MODE_WEBHOOK,
+            MODE_WECHAT_ILINK,
+            ONEBOT_GROUP,
+            QQ_TARGET_USER,
+            qq_bot_ext_options,
+        )
+        from src.recovery.options import (
+            DEFAULT_AI_RECOVERY_CONFIG,
+            KEY_AI_API_KEY,
+            KEY_AI_API_URL,
+            KEY_AI_ENABLED,
+            KEY_AI_MAX_INTERVENTIONS,
+            KEY_AI_MAX_STEPS,
+            KEY_AI_MODEL,
+            KEY_AI_PROTOCOL,
+            KEY_AI_TIMEOUT_SEC,
+            KEY_AUTO_REFOCUS,
+            KEY_HUMAN_IDLE_RESUME_SEC,
+            KEY_HUMAN_WINDOW_SEC,
+            PROTOCOL_RESPONSES,
+        )
+        from src.security import is_protected_secret, unprotect_secret
+        from src.ui.im_bind_tab import ImBindTab
+
+        class TrackingConfig(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.save_calls = 0
+
+            def save_file(self):
+                self.save_calls += 1
+
+        # 1) Unified 2-card layout, all 6 Password inputs, adjacent API URL + Key, save/keep/clear/probe.
+        qq_cfg = TrackingConfig(qq_bot_ext_options.default_config)
+        ai_cfg = TrackingConfig(DEFAULT_AI_RECOVERY_CONFIG)
+        fake_qq_binder = SimpleNamespace(start=Mock(), start_claim_openid=Mock(), stop=Mock())
+        fake_wx_binder = SimpleNamespace(start=Mock(), start_claim_session=Mock(), stop=Mock())
+        probe_calls = []
+        notify_test_calls = []
+
+        def fake_ai_probe(cfg):
+            probe_calls.append(dict(cfg or {}))
+            return True, "AI 探测成功"
+
+        def fake_notify_test(cfg, *, mode=None):
+            notify_test_calls.append((mode, dict(cfg or {})))
+            return True, f"{mode} 测试成功"
+
+        tab = ImBindTab(
+            qq_binder=fake_qq_binder,
+            wechat_binder=fake_wx_binder,
+            qq_config_getter=lambda: qq_cfg,
+            ai_config_getter=lambda: ai_cfg,
+            test_notify_fn=fake_notify_test,
+            test_ai_fn=fake_ai_probe,
+        )
+        try:
+            # Exactly 2 unified cards; no duplicate standalone secret card.
+            self.assertTrue(hasattr(tab, "notify_card"))
+            self.assertTrue(hasattr(tab, "ai_card"))
+            self.assertFalse(hasattr(tab, "notify_secret_card"))
+
+            # All 6 secret inputs enforce Password EchoMode.
+            all_secret_inputs = (
+                tab.ai_key_input,
+                tab.qq_secret_input,
+                tab.wechat_bot_token_input,
+                tab.wechat_context_token_input,
+                tab.onebot_token_input,
+                tab.webhook_token_input,
+            )
+            for widget in all_secret_inputs:
+                self.assertEqual(widget.echoMode(), QLineEdit.EchoMode.Password)
+
+            # API URL and API Key are directly adjacent in the same AI form layout.
+            url_row, _ = tab.ai_form_layout.getWidgetPosition(tab.ai_url_input)
+            key_row, _ = tab.ai_form_layout.getWidgetPosition(tab.ai_key_input.parentWidget() or tab.ai_key_input)
+            if key_row < 0:
+                for row_idx in range(tab.ai_form_layout.rowCount()):
+                    item = tab.ai_form_layout.itemAt(row_idx, QFormLayout.ItemRole.FieldRole)
+                    if item is not None and item.layout() is not None:
+                        for sub_idx in range(item.layout().count()):
+                            if item.layout().itemAt(sub_idx).widget() is tab.ai_key_input:
+                                key_row = row_idx
+                                break
+            self.assertGreaterEqual(url_row, 0)
+            self.assertEqual(key_row, url_row + 1)
+
+            # Save AI URL + Password API Key + Model + tuning params together.
+            ai_plain = "sk-live-nsh-ai-secret-987654"
+            tab.ai_refocus_check.setChecked(True)
+            tab.ai_human_window_spin.setValue(4.5)
+            tab.ai_human_idle_spin.setValue(25.0)
+            tab.ai_enabled_check.setChecked(True)
+            tab.ai_protocol_combo.setCurrentText(PROTOCOL_RESPONSES)
+            tab.ai_url_input.setText("https://api.unified.example/v1")
+            tab.ai_key_input.setText(ai_plain)
+            tab.ai_model_input.setText("gpt-4.1-mini")
+            tab.ai_max_steps_spin.setValue(7)
+            tab.ai_max_interventions_spin.setValue(4)
+            tab.ai_timeout_spin.setValue(30.0)
+            tab.ai_save_btn.click()
+
+            self.assertEqual(tab.ai_key_input.text(), "")
+            self.assertEqual(ai_cfg.save_calls, 1)
+            self.assertEqual(ai_cfg[KEY_AUTO_REFOCUS], True)
+            self.assertEqual(ai_cfg[KEY_HUMAN_WINDOW_SEC], 4.5)
+            self.assertEqual(ai_cfg[KEY_HUMAN_IDLE_RESUME_SEC], 25.0)
+            self.assertEqual(ai_cfg[KEY_AI_ENABLED], True)
+            self.assertEqual(ai_cfg[KEY_AI_PROTOCOL], PROTOCOL_RESPONSES)
+            self.assertEqual(ai_cfg[KEY_AI_API_URL], "https://api.unified.example/v1")
+            self.assertEqual(ai_cfg[KEY_AI_MODEL], "gpt-4.1-mini")
+            self.assertEqual(ai_cfg[KEY_AI_MAX_STEPS], 7)
+            self.assertEqual(ai_cfg[KEY_AI_MAX_INTERVENTIONS], 4)
+            self.assertEqual(ai_cfg[KEY_AI_TIMEOUT_SEC], 30.0)
+            ai_stored = ai_cfg[KEY_AI_API_KEY]
+            self.assertTrue(is_protected_secret(ai_stored))
+            self.assertNotEqual(ai_stored, ai_plain)
+            self.assertEqual(unprotect_secret(ai_stored), ai_plain)
+            self.assertIn("已加密保存", tab.ai_summary_label.text())
+            self.assertNotIn(ai_plain, tab.ai_summary_label.text())
+            self.assertNotIn(ai_stored, tab.ai_summary_label.text())
+
+            # Saving again with empty password box keeps existing encrypted key untouched.
+            tab.ai_model_input.setText("gpt-4o")
+            tab.ai_save_btn.click()
+            self.assertEqual(ai_cfg[KEY_AI_MODEL], "gpt-4o")
+            self.assertEqual(ai_cfg[KEY_AI_API_KEY], ai_stored)
+
+            # Invalid dpapi:v1: string is safely rejected without mutating config or running probe.
+            tab.ai_key_input.setText("dpapi:v1:corrupted-invalid-blob")
+            tab.ai_test_btn.click()
+            self.assertEqual(tab.ai_key_input.text(), "")
+            self.assertEqual(ai_cfg[KEY_AI_API_KEY], ai_stored)
+            self.assertEqual(len(probe_calls), 0)
+            self.assertIn("失败", tab.ai_status_label.text())
+
+            # Clicking AI probe auto-saves latest UI edits before probing.
+            tab.ai_url_input.setText("https://api.autosaved.example/v1")
+            tab.ai_test_btn.click()
+            self.assertTrue(self._pump_events(lambda: len(probe_calls) == 1 and "AI 探测成功" in tab.ai_status_label.text()))
+            self.assertEqual(probe_calls[0][KEY_AI_API_URL], "https://api.autosaved.example/v1")
+            self.assertEqual(unprotect_secret(probe_calls[0][KEY_AI_API_KEY]), ai_plain)
+
+            # Clear AI API Key -> wiped and persisted.
+            tab.ai_key_input.setText("temp-draft")
+            tab.ai_key_clear_btn.click()
+            self.assertEqual(tab.ai_key_input.text(), "")
+            self.assertEqual(ai_cfg[KEY_AI_API_KEY], "")
+            self.assertIn("未配置", tab.ai_summary_label.text())
+            self.assertIn("已清除", tab.ai_status_label.text())
+
+            # Unified Notification card: save & clear across all 4 protocol pages and auto-save on test.
+            tab.notify_enabled_check.setChecked(True)
+            tab.notify_attach_img_check.setChecked(True)
+            tab.notify_del_local_check.setChecked(True)
+            tab.notify_ignore_manual_check.setChecked(False)
+
+            # QQ OAuth
+            tab.notify_mode_combo.setCurrentText(MODE_QQ_OAUTH)
+            tab.qq_app_id_input.setText("102938475")
+            tab.qq_secret_input.setText("QQ_MANUAL_SECRET_001")
+            tab.qq_target_type_combo.setCurrentText(QQ_TARGET_USER)
+            tab.qq_target_id_input.setText("OPENID_UNIFIED_001")
+            tab.qq_sandbox_check.setChecked(True)
+
+            # WeChat iLink
+            tab.notify_mode_combo.setCurrentText(MODE_WECHAT_ILINK)
+            tab.wechat_base_url_input.setText("https://ilinkai.weixin.qq.com")
+            tab.wechat_user_id_input.setText("wx_user_001@im.wechat")
+            tab.wechat_bot_token_input.setText("WX_BOT_TOKEN_002")
+            tab.wechat_context_token_input.setText("WX_CTX_TOKEN_003")
+
+            # OneBot v11
+            tab.notify_mode_combo.setCurrentText(MODE_ONEBOT)
+            tab.onebot_url_input.setText("http://127.0.0.1:5700")
+            tab.onebot_target_type_combo.setCurrentText(ONEBOT_GROUP)
+            tab.onebot_target_id_input.setText("99887766")
+            tab.onebot_token_input.setText("ONEBOT_TOKEN_004")
+
+            # Webhook
+            tab.notify_mode_combo.setCurrentText(MODE_WEBHOOK)
+            tab.webhook_url_input.setText("https://hook.example.com/notify")
+            tab.webhook_token_input.setText("WEBHOOK_TOKEN_005")
+
+            tab.notify_save_btn.click()
+
+            self.assertEqual(qq_cfg[KEY_ENABLED], True)
+            self.assertEqual(qq_cfg[KEY_MODE], MODE_WEBHOOK)
+            self.assertEqual(qq_cfg[KEY_ATTACH_SCREENSHOT], True)
+            self.assertEqual(qq_cfg[KEY_DELETE_LOCAL_AFTER_PUSH], True)
+            self.assertEqual(qq_cfg[KEY_IGNORE_MANUAL_STOP], False)
+            self.assertEqual(qq_cfg[KEY_QQ_APP_ID], "102938475")
+            self.assertEqual(qq_cfg[KEY_QQ_TARGET_TYPE], QQ_TARGET_USER)
+            self.assertEqual(qq_cfg[KEY_QQ_TARGET_ID], "OPENID_UNIFIED_001")
+            self.assertEqual(qq_cfg[KEY_QQ_SANDBOX], True)
+            self.assertEqual(qq_cfg[KEY_WECHAT_BASE_URL], "https://ilinkai.weixin.qq.com")
+            self.assertEqual(qq_cfg[KEY_WECHAT_USER_ID], "wx_user_001@im.wechat")
+            self.assertEqual(qq_cfg[KEY_ONEBOT_URL], "http://127.0.0.1:5700")
+            self.assertEqual(qq_cfg[KEY_ONEBOT_TARGET_TYPE], ONEBOT_GROUP)
+            self.assertEqual(qq_cfg[KEY_ONEBOT_TARGET_ID], "99887766")
+            self.assertEqual(qq_cfg[KEY_WEBHOOK_URL], "https://hook.example.com/notify")
+
+            secret_pairs = (
+                (KEY_QQ_CLIENT_SECRET, "QQ_MANUAL_SECRET_001", tab.qq_secret_input, tab.qq_secret_clear_btn),
+                (KEY_WECHAT_BOT_TOKEN, "WX_BOT_TOKEN_002", tab.wechat_bot_token_input, tab.wechat_bot_token_clear_btn),
+                (KEY_WECHAT_CONTEXT_TOKEN, "WX_CTX_TOKEN_003", tab.wechat_context_token_input, tab.wechat_context_token_clear_btn),
+                (KEY_ONEBOT_TOKEN, "ONEBOT_TOKEN_004", tab.onebot_token_input, tab.onebot_token_clear_btn),
+                (KEY_WEBHOOK_TOKEN, "WEBHOOK_TOKEN_005", tab.webhook_token_input, tab.webhook_token_clear_btn),
+            )
+            for cfg_key, plain_val, line_edit, _clear_btn in secret_pairs:
+                self.assertEqual(line_edit.text(), "")
+                stored = qq_cfg[cfg_key]
+                self.assertTrue(is_protected_secret(stored))
+                self.assertNotEqual(stored, plain_val)
+                self.assertEqual(unprotect_secret(stored), plain_val)
+                for text in (
+                    tab.qq_summary_label.text(),
+                    tab.wechat_summary_label.text(),
+                    tab.notify_test_status_label.text(),
+                ):
+                    self.assertNotIn(plain_val, text)
+                    self.assertNotIn(stored, text)
+
+            # Leaving secret fields blank on subsequent save preserves all encrypted secrets.
+            saved_webhook_cipher = qq_cfg[KEY_WEBHOOK_TOKEN]
+            tab.webhook_url_input.setText("https://hook.example.com/v2")
+            tab.notify_test_btn.click()
+            self.assertTrue(
+                self._pump_events(lambda: len(notify_test_calls) == 1 and "测试成功" in tab.notify_test_status_label.text())
+            )
+            self.assertEqual(notify_test_calls[0][0], MODE_WEBHOOK)
+            self.assertEqual(notify_test_calls[0][1][KEY_WEBHOOK_URL], "https://hook.example.com/v2")
+            self.assertEqual(notify_test_calls[0][1][KEY_WEBHOOK_TOKEN], saved_webhook_cipher)
+
+            # Clear buttons wipe each notification secret individually.
+            for cfg_key, _plain_val, line_edit, clear_btn in secret_pairs:
+                line_edit.setText("draft-secret")
+                clear_btn.click()
+                self.assertEqual(line_edit.text(), "")
+                self.assertEqual(qq_cfg[cfg_key], "")
+        finally:
+            tab.close()
+            tab.deleteLater()
+            self._app.processEvents()
+
+        # 2) Opening tab with legacy plaintext secrets auto-migrates in place & persists to disk.
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_qq_cfg = Config(
+                QQ_BOT_EXT_OPTION_NAME,
+                dict(qq_bot_ext_options.default_config),
+                folder=tmp,
+            )
+            legacy_ai_cfg = Config(
+                AI_RECOVERY_OPTION_NAME,
+                dict(DEFAULT_AI_RECOVERY_CONFIG),
+                folder=tmp,
+            )
+            legacy_qq_cfg[KEY_QQ_CLIENT_SECRET] = "LEGACY_PLAIN_QQ_SECRET"
+            legacy_qq_cfg[KEY_ONEBOT_TOKEN] = "LEGACY_PLAIN_ONEBOT_TOKEN"
+            legacy_qq_cfg[KEY_WEBHOOK_TOKEN] = "LEGACY_PLAIN_WEBHOOK_TOKEN"
+            legacy_qq_cfg.save_file()
+            legacy_ai_cfg[KEY_AI_API_KEY] = "LEGACY_PLAIN_AI_KEY"
+            legacy_ai_cfg.save_file()
+
+            tab2 = ImBindTab(
+                qq_binder=SimpleNamespace(start=Mock(), start_claim_openid=Mock(), stop=Mock()),
+                wechat_binder=SimpleNamespace(start=Mock(), start_claim_session=Mock(), stop=Mock()),
+                qq_config_getter=lambda: legacy_qq_cfg,
+                ai_config_getter=lambda: legacy_ai_cfg,
+            )
+            try:
+                tab2.show()
+                self._app.processEvents()
+                for key, expected in (
+                    (KEY_QQ_CLIENT_SECRET, "LEGACY_PLAIN_QQ_SECRET"),
+                    (KEY_ONEBOT_TOKEN, "LEGACY_PLAIN_ONEBOT_TOKEN"),
+                    (KEY_WEBHOOK_TOKEN, "LEGACY_PLAIN_WEBHOOK_TOKEN"),
+                ):
+                    self.assertTrue(is_protected_secret(legacy_qq_cfg[key]))
+                    self.assertNotEqual(legacy_qq_cfg[key], expected)
+                    self.assertEqual(unprotect_secret(legacy_qq_cfg[key]), expected)
+
+                self.assertTrue(is_protected_secret(legacy_ai_cfg[KEY_AI_API_KEY]))
+                self.assertNotEqual(legacy_ai_cfg[KEY_AI_API_KEY], "LEGACY_PLAIN_AI_KEY")
+                self.assertEqual(unprotect_secret(legacy_ai_cfg[KEY_AI_API_KEY]), "LEGACY_PLAIN_AI_KEY")
+
+                qq_disk = (Path(tmp) / f"{QQ_BOT_EXT_OPTION_NAME}.json").read_text(encoding="utf-8")
+                ai_disk = (Path(tmp) / f"{AI_RECOVERY_OPTION_NAME}.json").read_text(encoding="utf-8")
+                self.assertNotIn("LEGACY_PLAIN_QQ_SECRET", qq_disk)
+                self.assertNotIn("LEGACY_PLAIN_ONEBOT_TOKEN", qq_disk)
+                self.assertNotIn("LEGACY_PLAIN_WEBHOOK_TOKEN", qq_disk)
+                self.assertNotIn("LEGACY_PLAIN_AI_KEY", ai_disk)
+                self.assertIn("dpapi:v1:", qq_disk)
+                self.assertIn("dpapi:v1:", ai_disk)
+
+                # Subsequent refresh on already-protected values does not rewrite again.
+                with patch.object(legacy_qq_cfg, "save_file") as mock_qq_save, patch.object(
+                    legacy_ai_cfg, "save_file"
+                ) as mock_ai_save:
+                    tab2.refresh_summaries()
+                    mock_qq_save.assert_not_called()
+                    mock_ai_save.assert_not_called()
+            finally:
+                tab2.close()
+                tab2.deleteLater()
+                self._app.processEvents()
+
+    def test_im_bind_tab_bound_preserves_other_drafts_claim_protects_secrets_and_guards_invalid_urls(self):
+        from src.notifications import (
+            QrBindState,
+            STATUS_BOUND,
+            WechatIlinkQrBinder,
+        )
+        from src.notifications.options import (
+            KEY_QQ_APP_ID,
+            KEY_QQ_CLIENT_SECRET,
+            KEY_WECHAT_BOT_TOKEN,
+            QQ_TARGET_USER,
+            qq_bot_ext_options,
+        )
+        from src.security import is_protected_secret, protect_secret, unprotect_secret
+        from src.ui.im_bind_tab import ImBindTab
+
+        class TrackingConfig(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.save_calls = 0
+
+            def save_file(self):
+                self.save_calls += 1
+
+        qq_cfg = TrackingConfig(qq_bot_ext_options.default_config)
+        fake_qq_binder = SimpleNamespace(start=Mock(), start_claim_openid=Mock(), stop=Mock())
+        real_wx_binder = WechatIlinkQrBinder()
+        tab = ImBindTab(
+            qq_binder=fake_qq_binder,
+            wechat_binder=real_wx_binder,
+            qq_config_getter=lambda: qq_cfg,
+            ai_config_getter=lambda: {},
+        )
+        try:
+            # 1) Unsaved drafts in other protocols & top 3 switches survive QQ & WeChat STATUS_BOUND.
+            tab.notify_attach_img_check.setChecked(False)
+            tab.notify_del_local_check.setChecked(False)
+            tab.notify_ignore_manual_check.setChecked(False)
+            tab.onebot_url_input.setText("http://127.0.0.1:9999/unsaved")
+            tab.onebot_target_id_input.setText("888777666")
+            tab.webhook_url_input.setText("https://draft.example.com/hook")
+            tab.wechat_user_id_input.setText("unsaved_wx_draft")
+
+            tab._emit_qq_state(
+                QrBindState(
+                    status=STATUS_BOUND,
+                    message="QQ 绑定成功",
+                    credentials={
+                        "app_id": "102888999",
+                        "app_secret": "QQ_BOUND_SECRET_DRAFT_CHECK",
+                        "target_type": QQ_TARGET_USER,
+                        "target_id": "QQ_OPENID_DRAFT_CHECK",
+                    },
+                )
+            )
+            self.assertTrue(self._pump_events(lambda: tab.qq_app_id_input.text() == "102888999"))
+            self.assertEqual(tab.onebot_url_input.text(), "http://127.0.0.1:9999/unsaved")
+            self.assertEqual(tab.onebot_target_id_input.text(), "888777666")
+            self.assertEqual(tab.webhook_url_input.text(), "https://draft.example.com/hook")
+            self.assertEqual(tab.wechat_user_id_input.text(), "unsaved_wx_draft")
+            self.assertFalse(tab.notify_attach_img_check.isChecked())
+            self.assertFalse(tab.notify_del_local_check.isChecked())
+            self.assertFalse(tab.notify_ignore_manual_check.isChecked())
+
+            tab.qq_app_id_input.setText("unsaved_qq_appid_draft")
+            tab._emit_wechat_state(
+                QrBindState(
+                    status=STATUS_BOUND,
+                    message="微信绑定成功",
+                    credentials={
+                        "base_url": "https://ilinkai.weixin.qq.com",
+                        "bot_token": "WX_BOUND_TOK_DRAFT_CHECK",
+                        "from_user_id": "wx_bound_user_ok",
+                        "context_token": "WX_BOUND_CTX_DRAFT_CHECK",
+                    },
+                )
+            )
+            self.assertTrue(self._pump_events(lambda: tab.wechat_user_id_input.text() == "wx_bound_user_ok"))
+            self.assertEqual(tab.qq_app_id_input.text(), "unsaved_qq_appid_draft")
+            self.assertEqual(tab.onebot_url_input.text(), "http://127.0.0.1:9999/unsaved")
+            self.assertEqual(tab.webhook_url_input.text(), "https://draft.example.com/hook")
+            self.assertFalse(tab.notify_attach_img_check.isChecked())
+            self.assertFalse(tab.notify_del_local_check.isChecked())
+            self.assertFalse(tab.notify_ignore_manual_check.isChecked())
+
+            # 2) start_qq_claim rejects corrupted dpapi:v1:, encrypts & clears valid input, never emits dpapi:v1:.
+            prev_qq_cipher = qq_cfg[KEY_QQ_CLIENT_SECRET]
+            tab.qq_app_id_input.setText("102777111")
+            tab.qq_secret_input.setText("dpapi:v1:corrupted_qq_secret")
+            tab.start_qq_claim()
+            fake_qq_binder.start_claim_openid.assert_not_called()
+            self.assertEqual(tab.qq_secret_input.text(), "")
+            self.assertEqual(qq_cfg[KEY_QQ_CLIENT_SECRET], prev_qq_cipher)
+            self.assertIn("失败", tab.qq_status_label.text())
+
+            # Plaintext in qq_secret_input -> encrypted, persisted, cleared, and plaintext passed to binder.
+            saves_before = qq_cfg.save_calls
+            tab.qq_secret_input.setText("QQ_FRESH_CLAIM_SECRET_42")
+            tab.start_qq_claim()
+            self.assertEqual(tab.qq_secret_input.text(), "")
+            self.assertEqual(qq_cfg[KEY_QQ_APP_ID], "102777111")
+            self.assertTrue(is_protected_secret(qq_cfg[KEY_QQ_CLIENT_SECRET]))
+            self.assertEqual(unprotect_secret(qq_cfg[KEY_QQ_CLIENT_SECRET]), "QQ_FRESH_CLAIM_SECRET_42")
+            self.assertGreater(qq_cfg.save_calls, saves_before)
+            fake_qq_binder.start_claim_openid.assert_called_once()
+            self.assertEqual(
+                fake_qq_binder.start_claim_openid.call_args.args[:2],
+                ("102777111", "QQ_FRESH_CLAIM_SECRET_42"),
+            )
+
+            # Valid local dpapi:v1: pasted into qq_secret_input is decrypted before passing to binder.
+            fake_qq_binder.start_claim_openid.reset_mock()
+            valid_qq_cipher = protect_secret("QQ_DECRYPTED_FROM_CIPHER")
+            tab.qq_secret_input.setText(valid_qq_cipher)
+            tab.start_qq_claim()
+            self.assertEqual(tab.qq_secret_input.text(), "")
+            fake_qq_binder.start_claim_openid.assert_called_once()
+            self.assertEqual(
+                fake_qq_binder.start_claim_openid.call_args.args[1],
+                "QQ_DECRYPTED_FROM_CIPHER",
+            )
+
+            # 3) start_wechat_claim rejects corrupted dpapi:v1: & encrypts+clears valid input;
+            #    invalid wechat_base_url_input in start_wechat_bind & start_wechat_claim fails cleanly without raising.
+            prev_wx_cipher = qq_cfg[KEY_WECHAT_BOT_TOKEN]
+            tab.wechat_bot_token_input.setText("dpapi:v1:corrupted_wx_token")
+            tab.start_wechat_claim()
+            self.assertEqual(tab.wechat_bot_token_input.text(), "")
+            self.assertEqual(qq_cfg[KEY_WECHAT_BOT_TOKEN], prev_wx_cipher)
+            self.assertIn("失败", tab.wechat_status_label.text())
+
+            with patch.object(real_wx_binder, "start_claim_session") as mock_wx_claim:
+                saves_before_wx = qq_cfg.save_calls
+                tab.wechat_base_url_input.setText("https://ilinkai.weixin.qq.com")
+                tab.wechat_bot_token_input.setText("WX_FRESH_CLAIM_TOKEN_99")
+                tab.start_wechat_claim()
+                self.assertEqual(tab.wechat_bot_token_input.text(), "")
+                self.assertTrue(is_protected_secret(qq_cfg[KEY_WECHAT_BOT_TOKEN]))
+                self.assertEqual(unprotect_secret(qq_cfg[KEY_WECHAT_BOT_TOKEN]), "WX_FRESH_CLAIM_TOKEN_99")
+                self.assertGreater(qq_cfg.save_calls, saves_before_wx)
+                mock_wx_claim.assert_called_once()
+                self.assertEqual(mock_wx_claim.call_args.args[0], "WX_FRESH_CLAIM_TOKEN_99")
+
+            # Invalid base URL on real WechatIlinkQrBinder must NOT raise and must update UI cleanly.
+            for bad_url in ("http://ilinkai.weixin.qq.com", "https://evil.example.com"):
+                tab.wechat_base_url_input.setText(bad_url)
+                tab.start_wechat_bind()
+                self.assertIn("无效", tab.wechat_status_label.text())
+                self.assertEqual(tab.wechat_qr_label.text(), "服务地址无效")
+                self.assertNotIn("正在获取", tab.wechat_status_label.text())
+
+                tab.start_wechat_claim()
+                self.assertIn("无效", tab.wechat_status_label.text())
+                self.assertEqual(tab.wechat_qr_label.text(), "服务地址无效")
+                self.assertNotIn("正在等待", tab.wechat_status_label.text())
+        finally:
+            tab.close()
+            tab.deleteLater()
+            self._app.processEvents()
 
 
 if __name__ == "__main__":
