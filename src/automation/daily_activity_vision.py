@@ -308,12 +308,16 @@ class DailyActivityVision:
                 states.append(DailyCardState())
         return tuple(states)
 
-    def _daily_observation(self, frame, ocr):
+    def _daily_observation(self, frame, ocr, ocr_text=None):
         targets, completed = {}, set()
-        def text(roi):
-            t = self._ocr(ocr, r".+", roi)
-            return t.text if t else ""
-        titles = self.daily.read_titles(frame, text)
+        if ocr_text is None:
+            def text(roi):
+                t = self._ocr(ocr, r".+", roi)
+                return t.text if t else ""
+            title_reader = text
+        else:
+            title_reader = ocr_text
+        titles = self.daily.read_titles(frame, title_reader)
         layout = self.daily._layout(self.daily._gray(frame))
         sx, sy, top = layout
         h, w = frame.shape[:2]
@@ -382,7 +386,7 @@ class DailyActivityVision:
                 x1, y1, x2-x1, y2-y1, label.confidence)
         return targets
 
-    def observe(self, frame, ocr=None, *, native_find=None) -> ActivityObservation:
+    def observe(self, frame, ocr=None, native_find=None, ocr_text=None) -> ActivityObservation:
         gray = self.daily._gray(frame)
         if gray is None or gray.shape[0] < 300 or not 1.65 <= gray.shape[1]/gray.shape[0] <= 1.95:
             return ActivityObservation("unknown", {})
@@ -434,7 +438,7 @@ class DailyActivityVision:
             first = first if cell.size and cell.std() > 12 else None
             return obs("gift_grid", first_gift=first, send_gift=find("send_gift"))
         if self.daily.is_daily(frame):
-            return self._daily_observation(frame, ocr)
+            return self._daily_observation(frame, ocr, ocr_text=ocr_text)
         moments_nav = find("moments_nav")
         moments_header = bool(find("moments_tabs")) if moments_nav else False
         if moments_nav and not moments_header and native_find is not None:

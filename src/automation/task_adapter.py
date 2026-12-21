@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime
+import inspect
 import json
 from pathlib import Path
 import re
@@ -24,6 +25,50 @@ from .native_safety import FrameUnavailable, read_native_frame, release_key, rel
 logger = Logger.get_logger(__name__)
 
 TEAM_OPTIONS = ("团队1", "团队2")
+
+_FARM_AI_FORBIDDEN_STATES = frozenset({
+    "combat",
+    "combat_check",
+    "input",
+    "input_uncertain",
+    "recovery",
+})
+
+_FARM_STEP_REQUIRED_TARGETS = {
+    "menu": "dungeon",
+    "dungeons": "qiangu",
+    "detail": "wuling",
+    "start_popup": "start",
+    "ready": "ready",
+    "restart": "restart",
+    "restart_confirm": "restart_confirm",
+    "leave": "leave",
+    "leave_confirm": "leave_confirm",
+}
+
+
+def _is_farm_ai_recoverable(error: FarmError) -> bool:
+    state = getattr(error, "state", "") or ""
+    if not state or state in _FARM_AI_FORBIDDEN_STATES:
+        return False
+    desc = getattr(error, "description", "") or ""
+    if "revive limit exceeded" in desc:
+        return False
+    return True
+
+
+def _call_farm_ai_recover(ai_helper, *, expected_state: str, reason: str, error_state: str = ""):
+    kwargs = {"expected_state": expected_state, "reason": reason}
+    if error_state:
+        try:
+            sig = inspect.signature(ai_helper)
+            if "error_state" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+            ):
+                kwargs["error_state"] = error_state
+        except (TypeError, ValueError):
+            pass
+    return ai_helper(**kwargs)
 
 
 def resolve_team_index(choice) -> int:
@@ -185,6 +230,7 @@ class NshmFarmTask(BaseTask):
             )
             current_settings = settings
             current_resume = resume_instance
+            consecutive_passive_resumes = 0
             while True:
                 backend._completed_offset = total_completed
                 flow = FarmFlow(backend, current_settings)
@@ -192,18 +238,30 @@ class NshmFarmTask(BaseTask):
                     success = flow.run(start_in_instance=current_resume)
                 except FarmError as error:
                     total_completed += flow.completed_runs
+                    if flow.completed_runs > 0:
+                        consecutive_passive_resumes = 0
                     self._release_w()
+                    ai_helper = getattr(backend, "try_ai_recover_obstruction", None)
                     if (
                         not self._is_manual_stop(error)
-                        and error.state in {"main", "page_recovery", "target_lock"}
+                        and _is_farm_ai_recoverable(error)
+                        and callable(ai_helper)
                         and backend._smart_recovery_active()
                     ):
-                        outcome = backend.try_ai_recover_obstruction(
-                            expected_state="逆水寒千蛊迷阵副本或主界面，无未知弹窗遮挡",
+                        expected = (
+                            "逆水寒游戏主界面或副本退出确认界面，无未知弹窗遮挡"
+                            if error.state in {"leave", "leave_confirm", "return_main"}
+                            else "逆水寒千蛊迷阵副本或主界面，无未知弹窗遮挡"
+                        )
+                        outcome = _call_farm_ai_recover(
+                            ai_helper,
+                            expected_state=expected,
                             reason=str(error),
+                            error_state=error.state,
                         )
                         if outcome is not None and outcome.recovered:
                             if outcome.tier == "L2_ai":
+                                consecutive_passive_resumes = 0
                                 notify_task_event(
                                     self,
                                     status="AI 自愈恢复",
@@ -213,6 +271,10 @@ class NshmFarmTask(BaseTask):
                                     error=False,
                                     manual_stop=False,
                                 )
+                            else:
+                                consecutive_passive_resumes += 1
+                                if consecutive_passive_resumes > 1:
+                                    raise
                             remaining = target_runs - total_completed
                             if remaining <= 0:
                                 success = True
@@ -431,14 +493,29 @@ class OkFarmBackend:
             self.task.send_key(key, down_time=0.12)
         finally:
             release_key(interaction, key)
+            self.smart_recovery.record_automation_input()
 
-    def _verify_farm_resumable(self, frame) -> bool:
+    def _verify_farm_resumable(self, frame, *, error_state: str = "") -> bool:
         vision = getattr(self.task, "_vision", None)
         if vision is None or frame is None:
             return False
         self.task._last_frame = frame.copy()
         use_ocr = self.task.config.get("OCR Fallback", True) if isinstance(getattr(self.task, "config", None), dict) else False
         obs = vision.observe(self.task._last_frame, self._ocr if use_ocr else None)
+        if error_state == "return_main":
+            return "main" in obs.signals
+        if error_state == "entering_instance" and obs.signals == frozenset({"ready_done"}):
+            return False
+        required_target = _FARM_STEP_REQUIRED_TARGETS.get(error_state)
+        if required_target is not None:
+            page_signal = "finished" if error_state == "restart" or error_state == "leave" else error_state
+            if obs.signals == frozenset({page_signal}) and required_target not in obs.targets:
+                return False
+        if error_state == "target_lock" and obs.signals == frozenset({"instance"}) and obs.boss_health is None:
+            if use_ocr and callable(getattr(vision, "read_boss_health", None)):
+                if vision.read_boss_health(self.task._last_frame, self._ocr) is not None:
+                    return True
+            return False
         if obs.signals & _FARM_RESUMABLE_SIGNALS:
             return True
         if (self._instance_context or self._target_searching) and use_ocr:
@@ -447,12 +524,17 @@ class OkFarmBackend:
                 return True
         return False
 
-    def try_ai_recover_obstruction(self, *, expected_state: str, reason: str = ""):
+    def try_ai_recover_obstruction(self, *, expected_state: str, reason: str = "", error_state: str = ""):
         if not self._smart_recovery_active():
             return None
         recent = list(getattr(self.task, "_recent_events", ()))
         if reason:
             recent.append(f"trigger: {reason}"[:160])
+        verify_fn = (
+            (lambda frame: self._verify_farm_resumable(frame, error_state=error_state))
+            if error_state
+            else self._verify_farm_resumable
+        )
         return self.smart_recovery.recover_obstruction(
             task_name=str(getattr(self.task, "name", "千蛊迷阵自动刷副本")),
             expected_state=expected_state,
@@ -460,7 +542,7 @@ class OkFarmBackend:
             execute_click=self._ai_execute_click,
             execute_key=self._ai_execute_key,
             refocus_game=self._try_activate_game,
-            verify_resumable=self._verify_farm_resumable,
+            verify_resumable=verify_fn,
             check_cancelled=self._is_cancelled_bool,
             wait_fn=self._recovery_wait,
             release_inputs=self.task._release_w,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import inspect
 import json
 import math
 from pathlib import Path
@@ -31,10 +32,48 @@ from .native_safety import FrameUnavailable, read_native_frame, release_key, rel
 
 logger = Logger.get_logger(__name__)
 
-_DAILY_AI_RECOVERABLE_STATES = frozenset({
-    "page_lost", "title_timeout", "entry_timeout", "refresh_target", "daily_icon",
-    "resume_page", "activity_target", "activity_page",
+_DAILY_AI_FORBIDDEN_STATES = frozenset({
+    "stopped",
+    "claim_unverified",
+    "claim_unavailable",
+    "refresh_limit",
+    "refresh_unchanged",
+    "observation_limit",
+    "timeout",
+    "focus_lost",
+    "capture",
+    "input",
+    "activity_key",
 })
+
+_DAILY_BOARD_VERIFY_STATES = frozenset({
+    "title_timeout",
+    "refresh_target",
+    "locked_changed",
+    "completed_changed",
+    "claim_target",
+})
+
+
+def _is_daily_ai_recoverable(error) -> bool:
+    if not isinstance(error, (DailyError, DailyActivityError)):
+        return False
+    state = getattr(error, "state", "") or ""
+    return bool(state) and state not in _DAILY_AI_FORBIDDEN_STATES
+
+
+def _call_ai_recover(ai_helper, *, expected_state: str, reason: str, error_state: str = ""):
+    kwargs = {"expected_state": expected_state, "reason": reason}
+    if error_state:
+        try:
+            sig = inspect.signature(ai_helper)
+            if "error_state" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+            ):
+                kwargs["error_state"] = error_state
+        except (TypeError, ValueError):
+            pass
+    return ai_helper(**kwargs)
 
 
 def _is_daily_manual_stop(task, error=None) -> bool:
@@ -123,6 +162,7 @@ class NshmDailyTask(BaseTask):
             backend = OkDailyActivityBackend(self)
             backend.activate_game()
             selection_only = self.config.get("仅筛选任务", False)
+            consecutive_passive_resumes = 0
             while True:
                 try:
                     resume = DailyActivitiesFlow(backend, activity_settings)
@@ -199,17 +239,20 @@ class NshmDailyTask(BaseTask):
                     ai_active = getattr(backend, "_smart_recovery_active", None)
                     if (
                         not _is_daily_manual_stop(self, error)
-                        and getattr(error, "state", "") in _DAILY_AI_RECOVERABLE_STATES
+                        and _is_daily_ai_recoverable(error)
                         and callable(ai_helper)
                         and callable(ai_active)
                         and ai_active()
                     ):
-                        outcome = ai_helper(
+                        outcome = _call_ai_recover(
+                            ai_helper,
                             expected_state="逆水寒青崖书界面、日课活动界面或主界面，无未知弹窗遮挡",
                             reason=str(error),
+                            error_state=getattr(error, "state", ""),
                         )
                         if outcome is not None and outcome.recovered:
                             if outcome.tier == "L2_ai":
+                                consecutive_passive_resumes = 0
                                 notify_task_event(
                                     self,
                                     status="AI 自愈恢复",
@@ -218,6 +261,10 @@ class NshmDailyTask(BaseTask):
                                     error=False,
                                     manual_stop=False,
                                 )
+                            else:
+                                consecutive_passive_resumes += 1
+                                if consecutive_passive_resumes > 1:
+                                    raise
                             continue
                         if outcome is not None and outcome.manual:
                             self._last_interruption_manual = True
@@ -353,13 +400,33 @@ class OkDailyBackend:
         box = max(boxes, key=lambda item: item.confidence)
         return Target(box.x, box.y, box.width, box.height, float(box.confidence), text=box.name)
 
-    def _verify_daily_resumable(self, frame) -> bool:
+    def _daily_titles_readable(self, frame) -> bool:
+        daily_vision = getattr(self.task, "_vision", None)
+        if daily_vision is None or not callable(getattr(daily_vision, "read_titles", None)):
+            return True
+        if not callable(getattr(self.task, "ocr", None)):
+            return True
+        titles = daily_vision.read_titles(frame, lambda roi: self._ocr_text(frame, roi))
+        completed_slots = frozenset()
+        activity_vision = getattr(self.task, "_activity_vision", None)
+        if activity_vision is not None and callable(getattr(activity_vision, "read_card_statuses", None)):
+            states = activity_vision.read_card_statuses(frame, ocr=self._verify_ocr)
+            if states is not None:
+                completed_slots = frozenset(i for i, state in enumerate(states) if state.completed)
+        return all(
+            title is not None or slot in completed_slots
+            for slot, title in enumerate(titles)
+        )
+
+    def _verify_daily_resumable(self, frame, *, error_state: str = "") -> bool:
         if frame is None:
             return False
         self.task._last_frame = frame.copy()
         daily_vision = getattr(self.task, "_vision", None)
         if daily_vision is not None:
             if daily_vision.is_daily(frame):
+                if error_state in _DAILY_BOARD_VERIFY_STATES:
+                    return self._daily_titles_readable(frame)
                 return True
             if daily_vision.is_main(frame, lambda roi: self._ocr_text(frame, roi)):
                 return True
@@ -369,29 +436,54 @@ class OkDailyBackend:
         activity_vision = getattr(self.task, "_activity_vision", None)
         if activity_vision is not None:
             obs = activity_vision.observe(frame, ocr=self._verify_ocr, native_find=self._native_feature)
-            if obs.page != "unknown":
+            if obs.page == "unknown":
+                return False
+            if obs.page == "main":
                 return True
+            if obs.page == "daily":
+                if error_state in _DAILY_BOARD_VERIFY_STATES:
+                    return self._daily_titles_readable(frame)
+                return True
+            if error_state in {"resume_loading", "party_arrival"} and obs.page == "flying":
+                return False
+            if error_state == "affection_return" and obs.page in {"affection", "meeting", "gift_grid", "gift_confirm"}:
+                return False
+            expected_page = OkDailyActivityBackend.CLICK_PAGES.get(error_state)
+            if expected_page is not None and obs.page == expected_page and error_state not in obs.targets:
+                return False
+            return True
         return False
 
-    def try_ai_recover_obstruction(self, *, expected_state: str, reason: str = ""):
+    def try_ai_recover_obstruction(self, *, expected_state: str, reason: str = "", error_state: str = ""):
         if not self._smart_recovery_active():
             return None
         recent = list(getattr(self.task, "_recent_events", ()))
         if reason:
             recent.append(f"trigger: {reason}"[:160])
-        return self.smart_recovery.recover_obstruction(
+        verify_fn = (
+            (lambda frame: self._verify_daily_resumable(frame, error_state=error_state))
+            if error_state
+            else self._verify_daily_resumable
+        )
+        outcome = self.smart_recovery.recover_obstruction(
             task_name=str(getattr(self.task, "name", "青崖书自动每日任务")),
             expected_state=expected_state,
             capture_frame=self._capture_frame_for_ai,
             execute_click=self._ai_execute_click,
             execute_key=self._ai_execute_key,
             refocus_game=self._try_activate_game,
-            verify_resumable=self._verify_daily_resumable,
+            verify_resumable=verify_fn,
             check_cancelled=self.stopped,
             wait_fn=self.sleep,
             recent_events=recent,
             run_dir=getattr(self.task, "_run_dir", None),
         )
+        if outcome is not None and outcome.recovered:
+            self._title_cache.clear()
+            self._status_ocr_cache.clear()
+            if hasattr(self, "_activity_observation"):
+                self._activity_observation = None
+        return outcome
 
     def stopped(self):
         return (self.task.exit_is_set() or not self.task.enabled
@@ -645,7 +737,12 @@ class OkDailyBackend:
 
     def dismiss_claim_reward(self):
         frame = self._capture()
-        observed = self.task._activity_vision.observe(frame, ocr=self._status_ocr, native_find=self._native_feature)
+        observed = self.task._activity_vision.observe(
+            frame,
+            ocr=self._status_ocr,
+            native_find=self._native_feature,
+            ocr_text=lambda roi: self._ocr_text(frame, roi),
+        )
         target = observed.targets.get("reward_popup_dismiss") if observed.page == "unknown" else None
         if target is None:
             return False
@@ -770,7 +867,12 @@ class OkDailyActivityBackend(OkDailyBackend):
 
     def observe_activity(self):
         frame = self._capture()
-        observation = self.task._activity_vision.observe(frame, ocr=self._activity_ocr, native_find=self._native_feature)
+        observation = self.task._activity_vision.observe(
+            frame,
+            ocr=self._activity_ocr,
+            native_find=self._native_feature,
+            ocr_text=lambda roi: self._ocr_text(frame, roi),
+        )
         self._check_input()
         previous = self._activity_observation
         if previous is None or (previous.page, previous.completed, previous.progress) != (

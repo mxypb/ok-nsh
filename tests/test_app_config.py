@@ -513,6 +513,393 @@ class TaskIntegrationRecoveryAndNotifyTests(unittest.TestCase):
         self.assertEqual(len(images), 1)
         self.assertIs(images[0], frame)
 
+    def test_daily_activity_timeouts_trigger_ai_fallback_and_resume_while_forbidden_never_do(self):
+        from src.automation.daily_activities import ActivityObservation, DailyActivityError
+        from src.automation.daily_flow import DailyError
+        from src.automation.farm_flow import Target
+
+        frame = np.zeros((720, 1280, 3), np.uint8)
+
+        def make_daily_task():
+            return SimpleNamespace(
+                name="青崖书自动每日任务",
+                project_root=ROOT,
+                enabled=True,
+                paused=False,
+                exit_is_set=lambda: False,
+                config={"仅筛选任务": False, "好感度角色": "自动"},
+                executor=SimpleNamespace(paused=False, interaction=SimpleNamespace(clickable=lambda: True)),
+                _last_frame=frame,
+                _last_titles=None,
+                _last_interruption_manual=False,
+                _recent_events=[],
+                _run_dir=None,
+                _vision=None,
+                _main_vision=None,
+                _activity_vision=None,
+                _event=Mock(),
+                _save_frame=Mock(),
+                info_set=Mock(),
+                notification=Mock(),
+                disable=Mock(),
+            )
+
+        # 1) Activity timeouts (moments_like / party_exit / photo_close / affection_return / town_scene)
+        #    and DailyError obstruction timeouts trigger AI fallback and resume cleanly.
+        for err in (
+            DailyActivityError("moments_like", "等待目标页面或控件超时"),
+            DailyActivityError("party_exit", "等待目标页面或控件超时"),
+            DailyActivityError("photo_close", "三次关闭后仍停留拍照预览页"),
+            DailyActivityError("affection_return", "连续多组 Esc 后仍未确认主界面"),
+            DailyActivityError("town_scene", "等待目标页面或控件超时"),
+            DailyError("title_timeout", "无法确认全部五个卡位标题，停止刷新"),
+        ):
+            with self.subTest(recoverable_state=err.state):
+                task = make_daily_task()
+                calls = {"resume": 0, "activity_run": 0}
+                ai_recover = Mock(
+                    return_value=RecoveryOutcome(
+                        recovered=True,
+                        kind=InterruptionKind.GAME_OBSTRUCTION,
+                        tier="L2_ai",
+                        reason="AI 已关闭遮挡弹窗",
+                    )
+                )
+                fake_backend = SimpleNamespace(
+                    activate_game=Mock(),
+                    _smart_recovery_active=lambda: True,
+                    try_ai_recover_obstruction=ai_recover,
+                )
+
+                class FakeDailyFlow:
+                    def __init__(self, backend, settings):
+                        self.locked_slots = {0: "朋友圈", 1: "扮演派对"}
+                        self.completed_slots = {2: "拍照", 3: "好感度", 4: "小镇"}
+                        self.refresh_counts = [0] * 5
+
+                    def run(self):
+                        return True
+
+                class FakeActivitiesFlow:
+                    def __init__(self, backend, settings=None, *, already_completed=0):
+                        self.completed_tasks = set()
+
+                    def resume_from_current(self, *, selection_only=False):
+                        calls["resume"] += 1
+                        return True
+
+                    def run(self, *, tasks=None):
+                        calls["activity_run"] += 1
+                        if calls["activity_run"] == 1:
+                            raise err
+                        self.completed_tasks = set(tasks or ())
+                        return True
+
+                with patch("src.automation.daily_task.DailyVision"), patch(
+                    "src.automation.daily_task.FarmVision"
+                ), patch("src.automation.daily_activity_vision.DailyActivityVision"), patch(
+                    "src.automation.daily_task.OkDailyActivityBackend", return_value=fake_backend
+                ), patch("src.automation.daily_task.DailyFlow", FakeDailyFlow), patch(
+                    "src.automation.daily_task.DailyActivitiesFlow", FakeActivitiesFlow
+                ), patch.object(Path, "mkdir"):
+                    self.assertTrue(NshmDailyTask.run(task))
+                ai_recover.assert_called_once()
+                self.assertEqual(ai_recover.call_args.kwargs.get("error_state"), err.state)
+                self.assertEqual(calls["resume"], 2)
+                self.assertEqual(calls["activity_run"], 2)
+                self.assertEqual(task.notification.call_count, 2)
+                self.assertIn("AI 自愈恢复", task.notification.call_args_list[0].args[0])
+                self.assertIn("已完成", task.notification.call_args_list[1].args[0])
+
+        # 2) Forbidden states (claim_unverified / refresh_limit / refresh_unchanged / stopped)
+        #    MUST NEVER trigger AI fallback.
+        for err in (
+            DailyError("claim_unverified", "领奖后未确认已领取，停止且不重试"),
+            DailyActivityError("claim_unverified", "无法确认「朋友圈」奖励已领取"),
+            DailyError("refresh_limit", "已达到青崖书总刷新次数上限"),
+            DailyError("refresh_unchanged", "第 1 个卡位连续刷新后标题未变化"),
+            DailyError("stopped", "任务已停止或暂停"),
+            DailyActivityError("stopped", "任务已停止或暂停"),
+        ):
+            with self.subTest(forbidden_state=f"{type(err).__name__}:{err.state}"):
+                task = make_daily_task()
+                ai_recover = Mock()
+                fake_backend = SimpleNamespace(
+                    activate_game=Mock(),
+                    _smart_recovery_active=lambda: True,
+                    try_ai_recover_obstruction=ai_recover,
+                )
+
+                class RaisingFlow:
+                    def __init__(self, backend, settings):
+                        self.locked_slots = {}
+                        self.completed_slots = {}
+                        self.refresh_counts = [0] * 5
+
+                    def run(self):
+                        raise err
+
+                class PassResumeFlow:
+                    def __init__(self, backend, settings=None, *, already_completed=0):
+                        self.completed_tasks = set()
+
+                    def resume_from_current(self, *, selection_only=False):
+                        return True
+
+                with patch("src.automation.daily_task.DailyVision"), patch(
+                    "src.automation.daily_task.FarmVision"
+                ), patch("src.automation.daily_activity_vision.DailyActivityVision"), patch(
+                    "src.automation.daily_task.OkDailyActivityBackend", return_value=fake_backend
+                ), patch("src.automation.daily_task.DailyFlow", RaisingFlow), patch(
+                    "src.automation.daily_task.DailyActivitiesFlow", PassResumeFlow
+                ), patch.object(Path, "mkdir"):
+                    self.assertFalse(NshmDailyTask.run(task))
+                ai_recover.assert_not_called()
+
+        # 3) _verify_daily_resumable rejects still-blocked activity control / incomplete daily titles
+        #    so AI is not skipped with L2_already_resumable on partial-overlay obstructions.
+        blocked_moments = ActivityObservation("moments", {}, liked=False)
+        clear_moments = ActivityObservation("moments", {"moments_like": Target(10, 10, 20, 20)}, liked=False)
+        vision_state = [blocked_moments]
+        titles_state = [(None, "拍照", "朋友圈", "好感度", "小镇")]
+        verify_task = SimpleNamespace(
+            name="青崖书自动每日任务",
+            enabled=True,
+            paused=False,
+            exit_is_set=lambda: False,
+            executor=SimpleNamespace(paused=False, interaction=SimpleNamespace(clickable=lambda: True)),
+            _last_frame=frame,
+            _vision=SimpleNamespace(
+                is_daily=Mock(return_value=False),
+                is_main=Mock(return_value=False),
+                read_titles=Mock(side_effect=lambda _f, _ocr: titles_state[0]),
+            ),
+            _main_vision=None,
+            _activity_vision=SimpleNamespace(
+                observe=Mock(side_effect=lambda *a, **k: vision_state[0]),
+                read_card_statuses=Mock(return_value=None),
+            ),
+            ocr=Mock(return_value=[]),
+            _event=Mock(),
+        )
+        backend = OkDailyActivityBackend(verify_task)
+        self.assertFalse(backend._verify_daily_resumable(frame, error_state="moments_like"))
+        vision_state[0] = clear_moments
+        self.assertTrue(backend._verify_daily_resumable(frame, error_state="moments_like"))
+        verify_task._vision.is_daily.return_value = True
+        self.assertFalse(backend._verify_daily_resumable(frame, error_state="title_timeout"))
+        titles_state[0] = ("扮演派对", "拍照", "朋友圈", "好感度", "小镇")
+        self.assertTrue(backend._verify_daily_resumable(frame, error_state="title_timeout"))
+
+    def test_farm_expanded_timeouts_and_cart_obstruction_fallback_preserve_progress_and_bounds(self):
+        from src.automation.farm_flow import FarmError, RecoveryExhausted
+        from src.automation.native_safety import FrameUnavailable
+
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        interaction = SimpleNamespace(clickable=lambda: True, send_key_up=Mock(), mouse_up=Mock())
+
+        def make_farm_task():
+            t = SimpleNamespace(
+                name="千蛊迷阵自动刷副本",
+                project_root=ROOT,
+                enabled=True,
+                paused=False,
+                exit_is_set=lambda: False,
+                config={"Repeat Count": 3, "团队选择": "团队1"},
+                executor=SimpleNamespace(paused=False, interaction=interaction, check_enabled=Mock()),
+                _held=False,
+                _held_key="w",
+                _held_interaction=None,
+                _last_state=None,
+                _last_frame=frame,
+                _last_interruption_manual=False,
+                _recent_events=[],
+                _run_dir=None,
+                _vision=None,
+                _event=Mock(),
+                _save_frame=Mock(),
+                _activate_game=Mock(),
+                _stopped_popup=Mock(),
+                info_set=Mock(),
+                notification=Mock(),
+                disable=Mock(),
+            )
+            t._release_w = MethodType(NshmFarmTask._release_w, t)
+            t._is_manual_stop = MethodType(NshmFarmTask._is_manual_stop, t)
+            t._farm_vision_config = MethodType(NshmFarmTask._farm_vision_config, t)
+            return t
+
+        # 1) Farm entry_timeout / state_timeout states (e.g. entering_instance, menu) trigger AI and keep progress.
+        task = make_farm_task()
+        seen_runs = []
+        ai_recover = Mock(
+            return_value=RecoveryOutcome(
+                recovered=True,
+                kind=InterruptionKind.GAME_OBSTRUCTION,
+                tier="L2_ai",
+                reason="AI 已关闭进入副本弹窗",
+            )
+        )
+        fake_backend = SimpleNamespace(
+            recovery=SimpleNamespace(execute=lambda fn: fn()),
+            _completed_offset=0,
+            _smart_recovery_active=lambda: True,
+            try_ai_recover_obstruction=ai_recover,
+        )
+
+        class TimeoutThenFinishFlow:
+            def __init__(self, backend, settings):
+                seen_runs.append((backend._completed_offset, settings.repeat_count))
+                self.completed_runs = 0
+
+            def run(self, start_in_instance=False):
+                if len(seen_runs) == 1:
+                    self.completed_runs = 2
+                    raise FarmError("entering_instance", "timed out")
+                self.completed_runs = 1
+                return True
+
+        with patch("src.automation.task_adapter.OkFarmBackend", return_value=fake_backend), patch(
+            "src.automation.task_adapter.FarmVision"
+        ), patch("src.automation.task_adapter.FarmFlow", TimeoutThenFinishFlow), patch.object(Path, "mkdir"):
+            self.assertTrue(NshmFarmTask.run(task))
+        self.assertEqual(seen_runs, [(0, 3), (2, 1)])
+        ai_recover.assert_called_once()
+        self.assertEqual(ai_recover.call_args.kwargs.get("error_state"), "entering_instance")
+        self.assertEqual(task.notification.call_count, 2)
+        self.assertIn("AI 自愈恢复", task.notification.call_args_list[0].args[0])
+
+        # 2) Farm forbidden states (input_uncertain / revive limit exceeded / recovery exhausted) never call AI.
+        for err in (
+            FarmError("input_uncertain", "点击结果不确定"),
+            FarmError("boss", "revive limit exceeded"),
+            RecoveryExhausted("recovery", "重试 3 次仍未恢复"),
+        ):
+            with self.subTest(farm_forbidden=f"{err.state}:{err.description}"):
+                t = make_farm_task()
+                mock_ai = Mock()
+                fb = SimpleNamespace(
+                    recovery=SimpleNamespace(execute=lambda fn: fn()),
+                    _completed_offset=0,
+                    _smart_recovery_active=lambda: True,
+                    try_ai_recover_obstruction=mock_ai,
+                )
+
+                class FailFlow:
+                    def __init__(self, backend, settings):
+                        self.completed_runs = 0
+
+                    def run(self, start_in_instance=False):
+                        raise err
+
+                with patch("src.automation.task_adapter.OkFarmBackend", return_value=fb), patch(
+                    "src.automation.task_adapter.FarmVision"
+                ), patch("src.automation.task_adapter.FarmFlow", FailFlow), patch.object(Path, "mkdir"):
+                    self.assertFalse(NshmFarmTask.run(t))
+                mock_ai.assert_not_called()
+
+        # 3) Passive L2_already_resumable never emits AI notify and never infinite-loops.
+        t_passive = make_farm_task()
+        passive_ai = Mock(
+            return_value=RecoveryOutcome(
+                recovered=True,
+                kind=InterruptionKind.GAME_OBSTRUCTION,
+                tier="L2_already_resumable",
+                reason="画面已可恢复",
+            )
+        )
+        fb_passive = SimpleNamespace(
+            recovery=SimpleNamespace(execute=lambda fn: fn()),
+            _completed_offset=0,
+            _smart_recovery_active=lambda: True,
+            try_ai_recover_obstruction=passive_ai,
+        )
+
+        class AlwaysMenuTimeoutFlow:
+            def __init__(self, backend, settings):
+                self.completed_runs = 0
+
+            def run(self, start_in_instance=False):
+                raise FarmError("menu", "timed out")
+
+        with patch("src.automation.task_adapter.OkFarmBackend", return_value=fb_passive), patch(
+            "src.automation.task_adapter.FarmVision"
+        ), patch("src.automation.task_adapter.FarmFlow", AlwaysMenuTimeoutFlow), patch.object(Path, "mkdir"):
+            self.assertFalse(NshmFarmTask.run(t_passive))
+        self.assertEqual(passive_ai.call_count, 2)
+        t_passive.notification.assert_called_once()
+        self.assertNotIn("AI 自愈恢复", t_passive.notification.call_args.args[0])
+
+        # 4) Cart task recovers from FrameUnavailable obstruction, preserves goal, and skips AI when paused.
+        executor = SimpleNamespace(interaction=interaction, current_job=None, paused=False)
+        cart_task = SimpleNamespace(
+            name="八荒会战自动攻击辎重车",
+            config={"目标金戈点": 20000},
+            enabled=True,
+            paused=False,
+            exit_is_set=lambda: False,
+            info_set=Mock(),
+            notification=Mock(),
+            executor=executor,
+            project_root=ROOT,
+            _last_frame=None,
+            _last_interruption_manual=False,
+            _recent_events=[],
+            _run_dir=None,
+        )
+        cart_task._finished = MethodType(NshmCartTask._finished, cart_task)
+
+        class FakeCartBackend:
+            def __init__(self, outcome):
+                self.last_frame = frame
+                self.release_attack = Mock()
+                self.try_ai_recover_obstruction = Mock(return_value=outcome)
+
+            def _smart_recovery_active(self):
+                return True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        fb_cart = FakeCartBackend(
+            RecoveryOutcome(
+                recovered=True,
+                kind=InterruptionKind.GAME_OBSTRUCTION,
+                tier="L2_ai",
+                reason="AI 已恢复战场画面",
+            )
+        )
+        with patch("src.automation.cart_task.verify_game_target"), patch(
+            "src.automation.cart_task.activate_game"
+        ), patch("src.automation.cart_task.OkCartBackend", return_value=fb_cart), patch(
+            "src.automation.cart_task.run_cart_attack",
+            side_effect=[FrameUnavailable("画面短暂不可用"), CartResult("goal", 20100, 2, 1)],
+        ) as run_cart:
+            self.assertTrue(NshmCartTask.run(cart_task))
+        self.assertEqual(run_cart.call_count, 2)
+        fb_cart.release_attack.assert_called_once()
+        fb_cart.try_ai_recover_obstruction.assert_called_once()
+        self.assertIn("AI 自愈恢复", cart_task.notification.call_args_list[0].args[0])
+        self.assertIn("已完成", cart_task.notification.call_args_list[1].args[0])
+
+        # Manual pause must prevent AI fallback even on 'outside' result.
+        cart_task.paused = True
+        cart_task.notification.reset_mock()
+        fb_paused = FakeCartBackend(
+            RecoveryOutcome(recovered=True, kind=InterruptionKind.GAME_OBSTRUCTION, tier="L2_ai")
+        )
+        with patch("src.automation.cart_task.verify_game_target"), patch(
+            "src.automation.cart_task.activate_game"
+        ), patch("src.automation.cart_task.OkCartBackend", return_value=fb_paused), patch(
+            "src.automation.cart_task.run_cart_attack",
+            return_value=CartResult("outside", 10000, 1, 0),
+        ):
+            self.assertFalse(NshmCartTask.run(cart_task))
+        fb_paused.try_ai_recover_obstruction.assert_not_called()
+
 
 class ImBindTabTests(unittest.TestCase):
     @classmethod

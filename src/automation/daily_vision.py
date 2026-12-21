@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Callable
 
 import cv2
 import numpy as np
 
 from .farm_vision import read_image
+
+_TITLE_NOISE_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
 
 
 class DailyVision:
@@ -127,6 +130,13 @@ class DailyVision:
         height, width = frame.shape[:2]
         return round(width * .966), round(height * .198)
 
+    @staticmethod
+    def _normalize_title(text: object) -> str | None:
+        if not isinstance(text, str):
+            return None
+        normalized = _TITLE_NOISE_RE.sub("", text)
+        return normalized or None
+
     def read_titles(self, frame: np.ndarray, ocr_text_callable: Callable) -> tuple[str | None, ...]:
         layout = self._layout(self._gray(frame))
         if layout is None:
@@ -138,10 +148,9 @@ class DailyVision:
             roi = [x1 * sx / width, ((y1 - 23) * sy + top) / height,
                    x2 * sx / width, ((y2 - 23) * sy + top) / height]
             text = ocr_text_callable(roi)
-            normalized = "".join(text.split()) if isinstance(text, str) else ""
-            # The flow needs readable non-target titles too: they prove a
-            # refresh changed the card and allow it to keep searching.
-            result.append(normalized or None)
+            # Strip punctuation/whitespace OCR noise (e.g. "拍！照" -> "拍照")
+            # while keeping readable non-target titles so refresh changes stay verifiable.
+            result.append(self._normalize_title(text))
         return tuple(result)
 
     def refresh_target(self, frame: np.ndarray, slot: int) -> tuple[int, int] | None:

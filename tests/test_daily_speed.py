@@ -12,8 +12,9 @@ from src.automation.daily_activities import (
     DailyActivitiesSettings, DailyActivityError, _Stopped,
 )
 from src.automation.daily_task import OkDailyActivityBackend
-from src.automation.daily_flow import DailyError
+from src.automation.daily_flow import DailyError, DailyFlow, DailyObservation, DailySettings
 from src.automation.daily_activity_vision import DailyActivityVision, FEATURES
+from src.automation.daily_vision import DailyVision
 from src.automation.farm_flow import Target
 from src.automation.farm_vision import read_image
 
@@ -167,6 +168,183 @@ class ParallelRecognitionTests(unittest.TestCase):
                     self.assertIsNotNone(actual)
                     self.assertEqual(actual, self.sequential_match(gray, name))
                     self.assertEqual((actual.x, actual.y), (550, 400))
+
+
+class DailyVisionTitleNormalizationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.vision = DailyVision(ROOT / "assets/nshm_features")
+
+    def test_read_titles_strips_punctuation_noise_and_keeps_non_target_titles(self):
+        frame = np.zeros((830, 1517, 3), dtype=np.uint8)
+        raw_target_noisy = iter(["拍！照", "好·感·度", "「朋友圈」!", " 扮 演·派 对 ", "小，镇..."])
+        with patch.object(self.vision, "_layout", return_value=(1.0, 1.0, 0.0)):
+            normalized_targets = self.vision.read_titles(frame, lambda _roi: next(raw_target_noisy))
+        self.assertEqual(normalized_targets, ("拍照", "好感度", "朋友圈", "扮演派对", "小镇"))
+
+        raw_mixed = iter(["游历江湖", "缉盗·一阶", "副本123", "PK切磋", "！！！   "])
+        with patch.object(self.vision, "_layout", return_value=(1.0, 1.0, 0.0)):
+            normalized_mixed = self.vision.read_titles(frame, lambda _roi: next(raw_mixed))
+        self.assertEqual(normalized_mixed, ("游历江湖", "缉盗一阶", "副本123", "PK切磋", None))
+        for title in normalized_mixed[:4]:
+            self.assertNotIn(title, DailyVision.TITLES)
+
+    def test_noisy_target_title_does_not_trigger_locked_changed_in_daily_flow(self):
+        frame = np.zeros((830, 1517, 3), dtype=np.uint8)
+        boards = [
+            ["拍照", "好感度", "朋友圈", "扮演派对", "游历"],
+            ["拍！照", "好·感·度", "朋友圈!", "扮演派对", "小镇"],
+            ["拍！照", "好感度", "朋友圈", "扮演派对", "小，镇"],
+        ]
+        index = [0]
+
+        class NoisyBoardBackend:
+            def __init__(self, vision):
+                self.vision = vision
+                self.clock = 0.0
+
+            def observe(self):
+                row = iter(boards[min(index[0], len(boards) - 1)])
+                with patch.object(self.vision, "_layout", return_value=(1.0, 1.0, 0.0)):
+                    titles = self.vision.read_titles(frame, lambda _roi: next(row))
+                return DailyObservation("daily", titles)
+
+            def observe_full(self):
+                return self.observe()
+
+            def refresh(self, slot):
+                index[0] = min(index[0] + 1, len(boards) - 1)
+
+            def sleep(self, seconds):
+                self.clock += seconds
+
+            def now(self):
+                return self.clock
+
+            def stopped(self):
+                return False
+
+            def status(self, label, completed):
+                pass
+
+        flow = DailyFlow(
+            NoisyBoardBackend(self.vision),
+            DailySettings(poll_interval=0.05, settle_seconds=0.05, refresh_interval=0.05),
+        )
+        self.assertTrue(flow.run())
+        self.assertEqual(set(flow.locked_slots.values()), {"拍照", "好感度", "朋友圈", "扮演派对", "小镇"})
+
+
+class SplitCompletedTitleOcrTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.vision = DailyActivityVision(ROOT / "assets/daily_steps")
+        cls.board_frame = read_image(ROOT / "tests/fixtures/completed_mixed.png")
+
+    def test_split_town_title_boxes_join_into_completed_and_pass_verify(self):
+        # Slot 0 in completed_mixed.png is completed & claimable; simulate PP-OCRv6
+        # splitting 「小镇」 into two boxes ('镇' on the right, higher-confidence '小' on the left).
+        slot_boxes = [
+            [
+                SimpleNamespace(x=930, y=505, width=26, height=34, confidence=0.91, name="镇"),
+                SimpleNamespace(x=900, y=505, width=26, height=34, confidence=0.97, name="小"),
+            ],
+            [SimpleNamespace(x=1150, y=505, width=60, height=34, confidence=0.96, name="拍照")],
+            [SimpleNamespace(x=1450, y=505, width=70, height=34, confidence=0.95, name="朋友圈")],
+            [SimpleNamespace(x=1760, y=505, width=80, height=34, confidence=0.94, name="扮演派对")],
+            [SimpleNamespace(x=2080, y=505, width=70, height=34, confidence=0.96, name="好感度")],
+        ]
+
+        def fake_ocr(*, x, y, to_x, to_y, match=None, threshold=0.65, frame=None):
+            if y > 0.635:
+                return []
+            center_x = (x + to_x) / 2
+            slot_centers = [((b[0] + b[2]) / 2) / 1517 for b in DailyVision.TITLE_BOXES]
+            slot = min(range(5), key=lambda idx: abs(slot_centers[idx] - center_x))
+            boxes = slot_boxes[slot]
+            if match is not None:
+                return [box for box in boxes if match.search(box.name)]
+            return list(boxes)
+
+        task = SimpleNamespace(
+            enabled=True, paused=False, exit_is_set=lambda: False,
+            executor=SimpleNamespace(paused=False, interaction=SimpleNamespace(clickable=lambda: True)),
+            next_frame=Mock(return_value=self.board_frame),
+            _last_frame=None, _event=Mock(), click=Mock(),
+            ocr=Mock(side_effect=fake_ocr),
+            _activity_vision=self.vision,
+        )
+        backend = OkDailyActivityBackend(task)
+        backend.now = lambda: 0.0
+        with patch("src.automation.daily_task.verify_game_target"):
+            observed = backend.observe_activity()
+
+        self.assertEqual(observed.page, "daily")
+        self.assertIn("小镇", observed.completed)
+        self.assertNotIn("小", observed.completed)
+        self.assertIn("task_小镇", observed.targets)
+        self.assertIn("claim_小镇", observed.targets)
+
+        flow = DailyActivitiesFlow(backend)
+        flow._claim = Mock()
+        with patch.object(backend, "observe_activity") as reobserve:
+            flow._verify("小镇", None, observed=observed)
+        reobserve.assert_not_called()
+        flow._claim.assert_called_once_with("小镇", observed)
+
+    def test_observe_keeps_single_box_fallback_when_ocr_text_omitted(self):
+        def single_box_ocr(pattern, roi):
+            if roi[1] > 0.635:
+                return None
+            center_x = (roi[0] + roi[2]) / 2
+            slot_centers = [((b[0] + b[2]) / 2) / 1517 for b in DailyVision.TITLE_BOXES]
+            slot = min(range(5), key=lambda idx: abs(slot_centers[idx] - center_x))
+            text = ("小", "拍照", "朋友圈", "扮演派对", "好感度")[slot]
+            return Target(900, 505, 26, 34, 0.97, text=text)
+
+        legacy = self.vision.observe(self.board_frame, ocr=single_box_ocr)
+        self.assertEqual(legacy.page, "daily")
+        self.assertIn("小", legacy.completed)
+        self.assertNotIn("小镇", legacy.completed)
+
+        joined = self.vision.observe(
+            self.board_frame,
+            ocr=single_box_ocr,
+            ocr_text=lambda roi: (
+                "小镇" if min(
+                    range(5),
+                    key=lambda idx: abs(((DailyVision.TITLE_BOXES[idx][0] + DailyVision.TITLE_BOXES[idx][2]) / 2) / 1517 - (roi[0] + roi[2]) / 2),
+                ) == 0 else "拍照"
+            ),
+        )
+        self.assertEqual(joined.page, "daily")
+        self.assertIn("小镇", joined.completed)
+        self.assertNotIn("小", joined.completed)
+
+    def test_dismiss_claim_reward_passes_multi_box_ocr_text_callback(self):
+        captured = {}
+
+        def fake_observe(frame, ocr=None, native_find=None, ocr_text=None):
+            captured["ocr_text"] = ocr_text
+            return ActivityObservation("daily", {})
+
+        task = SimpleNamespace(
+            enabled=True, paused=False, exit_is_set=lambda: False,
+            executor=SimpleNamespace(paused=False, interaction=SimpleNamespace(clickable=lambda: True)),
+            next_frame=Mock(return_value=self.board_frame),
+            _last_frame=None, _event=Mock(), click=Mock(),
+            ocr=Mock(return_value=[
+                SimpleNamespace(x=930, y=505, width=26, height=34, confidence=0.91, name="镇"),
+                SimpleNamespace(x=900, y=505, width=26, height=34, confidence=0.97, name="小"),
+            ]),
+            _activity_vision=SimpleNamespace(observe=Mock(side_effect=fake_observe)),
+        )
+        backend = OkDailyActivityBackend(task)
+        with patch("src.automation.daily_task.verify_game_target"):
+            self.assertFalse(backend.dismiss_claim_reward())
+        self.assertTrue(callable(captured.get("ocr_text")))
+        self.assertEqual(captured["ocr_text"]((0.3, 0.55, 0.42, 0.63)), "小镇")
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

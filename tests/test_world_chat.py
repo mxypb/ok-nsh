@@ -116,15 +116,19 @@ class NativeGuardTests(unittest.TestCase):
         self.task._detect.assert_called_once_with(self.task._last_frame,input_state=False,send_target=False)
 
     def test_clipboard_readback_mismatch_never_submits(self):
+        self.task.config = {'粘贴后复制核对': True}
         @contextmanager
-        def clipboard(task): yield {'owned_sequence':0}
-        with patch('src.world_chat.world_chat_task.preserved_clipboard',clipboard), \
-             patch('src.world_chat.world_chat_task.set_clipboard_text',return_value=1), \
-             patch('src.world_chat.world_chat_task.replace_owned_text',return_value=2), \
-             patch('src.world_chat.world_chat_task.read_clipboard',return_value=('错误文字',3)):
-            with self.assertRaises(ChatError): WorldChatTask.paste_verified(self.task,'测试')
-        self.assertEqual(self.task.click.call_count,1)  # Input focus only, never send.
-        self.assertNotIn('send_click',[call.args[0] for call in self.task._event.call_args_list])
+        def clipboard(task): yield {'owned_sequence': 0, 'owned_texts': set()}
+        with patch('src.world_chat.world_chat_task.preserved_clipboard', clipboard), \
+             patch('src.world_chat.world_chat_task.set_clipboard_text', return_value=1) as set_clip, \
+             patch('src.world_chat.world_chat_task.read_clipboard', return_value=('错误文字', 3)):
+            with self.assertRaises(ChatError): WorldChatTask.paste_verified(self.task, '测试')
+        self.assertEqual(set_clip.call_count, 3)
+        for call in set_clip.call_args_list:
+            self.assertEqual(call.args[1], '测试')
+        for call in self.task.click.call_args_list:
+            self.assertEqual(call.args[0], 'input_box')  # Input focus only, never send.
+        self.assertNotIn('send_click', [call.args[0] for call in self.task._event.call_args_list])
 
     def test_ctrl_release_survives_key_failure(self):
         self.task.send_key_down=Mock()
@@ -248,7 +252,7 @@ class ClipboardConflictResilienceTests(unittest.TestCase):
             clock[0] += seconds
 
         task = SimpleNamespace(
-            config=config if config is not None else {'发言文字': '招人测试', '粘贴后复制核对': True},
+            config=config if config is not None else {'发言文字': '招人测试', '粘贴后复制核对': False},
             enabled=True, paused=False, exit_is_set=lambda: False, _stop_reason=None,
             executor=SimpleNamespace(
                 paused=False, check_enabled=Mock(),
@@ -263,38 +267,24 @@ class ClipboardConflictResilienceTests(unittest.TestCase):
             setattr(task, name, MethodType(getattr(WorldChatTask, name), task))
         return task
 
-    def test_copy_probe_retries_on_transient_clipboard_lock_and_succeeds(self):
-        task = self._make_task()
-        captured_sentinel = []
-        reads = [0]
+    def test_default_config_disables_copy_verify_and_removes_sentinel_writer(self):
+        from ok import BaseTask
+        from src.world_chat import clipboard_bridge as cb
 
-        def fake_replace(t, seq, expected, replacement):
-            captured_sentinel.append(replacement)
-            return 2
+        def fake_base_init(self_task, *args, **kwargs):
+            self_task.default_config = {}
+            self_task.config_description = {}
+            self_task.config_type = {}
 
-        def fake_read(t):
-            reads[0] += 1
-            # First probe round times out (stays sentinel as if uTools locked Ctrl+C),
-            # second probe round succeeds and returns pasted text.
-            if task._chord.call_args_list.count(unittest.mock.call('c')) < 2:
-                return captured_sentinel[-1], 2
-            return '招人测试', 3
+        with patch.object(BaseTask, '__init__', fake_base_init):
+            task = WorldChatTask()
+        self.assertFalse(task.default_config['粘贴后复制核对'])
+        self.assertFalse(hasattr(cb, 'replace_owned_text'))
+        source = (Path(__file__).resolve().parents[1] / 'src' / 'world_chat' / 'world_chat_task.py').read_text(encoding='utf-8')
+        self.assertNotIn('ok-script-clipboard-check-', source)
 
-        @contextmanager
-        def fake_preserved(t):
-            yield {'owned_sequence': None, 'owned_texts': set()}
-
-        with patch('src.world_chat.world_chat_task.preserved_clipboard', fake_preserved), \
-             patch('src.world_chat.world_chat_task.set_clipboard_text', return_value=1), \
-             patch('src.world_chat.world_chat_task.replace_owned_text', side_effect=fake_replace), \
-             patch('src.world_chat.world_chat_task.read_clipboard', side_effect=fake_read):
-            WorldChatTask.paste_verified(task, '招人测试')
-
-        self.assertGreaterEqual(task._chord.call_args_list.count(unittest.mock.call('c')), 2)
-        self.assertIn('paste_verified', [c.args[0] for c in task._event.call_args_list])
-
-    def test_paste_verified_skips_copy_probe_when_disabled(self):
-        task = self._make_task({'发言文字': '招人测试', '粘贴后复制核对': False})
+    def test_paste_verified_skips_copy_probe_by_default(self):
+        task = self._make_task({'发言文字': '招人测试'})
 
         @contextmanager
         def fake_preserved(t):
@@ -302,58 +292,108 @@ class ClipboardConflictResilienceTests(unittest.TestCase):
 
         with patch('src.world_chat.world_chat_task.preserved_clipboard', fake_preserved), \
              patch('src.world_chat.world_chat_task.set_clipboard_text', return_value=1) as set_clip, \
-             patch('src.world_chat.world_chat_task.replace_owned_text') as replace_clip, \
              patch('src.world_chat.world_chat_task.read_clipboard') as read_clip:
             WorldChatTask.paste_verified(task, '招人测试')
 
         set_clip.assert_called_once_with(task, '招人测试')
-        replace_clip.assert_not_called()
         read_clip.assert_not_called()
         self.assertNotIn(unittest.mock.call('c'), task._chord.call_args_list)
         self.assertIn('paste_verified', [c.args[0] for c in task._event.call_args_list])
 
-    def test_replace_owned_text_allows_sequence_bump_and_sets_suppress_flags(self):
-        from src.world_chat import clipboard_bridge as cb
+    def test_empty_input_rewrites_clipboard_and_retries_up_to_three_times(self):
+        task = self._make_task({'发言文字': '招人测试', '粘贴后复制核对': False})
+        paste_calls = [0]
 
-        class FakeMime:
-            def __init__(self):
-                self._text = ''
-                self.data_map = {}
-            def setText(self, val):
-                self._text = val
-            def text(self):
-                return self._text
-            def setData(self, fmt, raw):
-                self.data_map[fmt] = raw
+        def fake_set_clip(t, text):
+            paste_calls[0] += 1
+            return paste_calls[0]
 
-        class FakeClipboard:
-            def __init__(self, initial):
-                self._text = initial
-                self.last_mime = None
-            def text(self):
-                return self._text
-            def setMimeData(self, mime):
-                self.last_mime = mime
-                self._text = mime.text()
+        # First 2 paste attempts leave input empty; 3rd attempt populates input.
+        def fake_detect(frame, **kwargs):
+            return ChatView(True, True, paste_calls[0] < 3, 'send')
 
-        clip = FakeClipboard('招人测试')
-        fake_qapp = SimpleNamespace(clipboard=lambda: clip)
-        fake_qt_core = SimpleNamespace(QMimeData=FakeMime)
-        fake_qt_widgets = SimpleNamespace(QApplication=fake_qapp)
-        # Sequence bumped from 10 to 99 by a third-party monitor, but text unchanged.
-        fake_win32 = SimpleNamespace(GetClipboardSequenceNumber=lambda: 99)
+        task._detect.side_effect = fake_detect
 
-        with patch.object(cb, 'on_ui', side_effect=lambda t, fn: fn()), \
-             patch.dict(sys.modules, {
-                 'win32clipboard': fake_win32,
-                 'PySide6.QtCore': fake_qt_core,
-                 'PySide6.QtWidgets': fake_qt_widgets,
-             }):
-            seq = cb.replace_owned_text(None, 10, '招人测试', 'ok-script-clipboard-check-abc')
-        self.assertEqual(seq, 99)
-        self.assertEqual(clip.text(), 'ok-script-clipboard-check-abc')
-        for fmt in cb._CLIPBOARD_SUPPRESS_FORMATS:
-            self.assertEqual(clip.last_mime.data_map.get(fmt), cb._DWORD_ZERO)
+        @contextmanager
+        def fake_preserved(t):
+            yield {'owned_sequence': None, 'owned_texts': set()}
+
+        with patch('src.world_chat.world_chat_task.preserved_clipboard', fake_preserved), \
+             patch('src.world_chat.world_chat_task.set_clipboard_text', side_effect=fake_set_clip) as set_clip:
+            WorldChatTask.paste_verified(task, '招人测试')
+
+        self.assertEqual(set_clip.call_count, 3)
+        for call in set_clip.call_args_list:
+            self.assertEqual(call.args[1], '招人测试')
+        events = [c.args[0] for c in task._event.call_args_list]
+        self.assertEqual(events.count('paste_retry'), 2)
+        self.assertIn('paste_verified', events)
+
+    def test_empty_input_fails_after_three_paste_attempts(self):
+        task = self._make_task({'发言文字': '招人测试', '粘贴后复制核对': False})
+        task._detect.return_value = ChatView(True, True, True, 'send')
+
+        @contextmanager
+        def fake_preserved(t):
+            yield {'owned_sequence': None, 'owned_texts': set()}
+
+        with patch('src.world_chat.world_chat_task.preserved_clipboard', fake_preserved), \
+             patch('src.world_chat.world_chat_task.set_clipboard_text', return_value=1) as set_clip:
+            with self.assertRaisesRegex(ChatError, '输入框仍为空'):
+                WorldChatTask.paste_verified(task, '招人测试')
+
+        self.assertEqual(set_clip.call_count, 3)
+        self.assertNotIn('send_click', [c.args[0] for c in task._event.call_args_list])
+
+    def test_manual_copy_verify_overwrites_legacy_sentinel_without_writing_sentinel(self):
+        task = self._make_task({'发言文字': '招人测试', '粘贴后复制核对': True})
+        written_texts = []
+
+        def fake_set_clip(t, text):
+            written_texts.append(text)
+            return len(written_texts)
+
+        # First paste attempt reads back a stale legacy sentinel from the game input;
+        # second paste attempt overwrites it cleanly and reads back '招人测试'.
+        def fake_read(t):
+            if len(written_texts) == 1:
+                return 'ok-script-clipboard-check-legacy123', 10
+            return '招人测试', 11
+
+        @contextmanager
+        def fake_preserved(t):
+            yield {'owned_sequence': None, 'owned_texts': set()}
+
+        with patch('src.world_chat.world_chat_task.preserved_clipboard', fake_preserved), \
+             patch('src.world_chat.world_chat_task.set_clipboard_text', side_effect=fake_set_clip), \
+             patch('src.world_chat.world_chat_task.read_clipboard', side_effect=fake_read):
+            WorldChatTask.paste_verified(task, '招人测试')
+
+        self.assertEqual(written_texts, ['招人测试', '招人测试'])
+        self.assertTrue(all('ok-script-clipboard-check-' not in item for item in written_texts))
+        self.assertIn('paste_verified', [c.args[0] for c in task._event.call_args_list])
+
+    def test_manual_copy_verify_retries_on_transient_clipboard_oserror_and_succeeds(self):
+        task = self._make_task({'发言文字': '招人测试', '粘贴后复制核对': True})
+        read_results = [OSError('OpenClipboard busy'), ('招人测试', 2)]
+
+        def fake_read(t):
+            result = read_results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        @contextmanager
+        def fake_preserved(t):
+            yield {'owned_sequence': None, 'owned_texts': set()}
+
+        with patch('src.world_chat.world_chat_task.preserved_clipboard', fake_preserved), \
+             patch('src.world_chat.world_chat_task.set_clipboard_text', return_value=1), \
+             patch('src.world_chat.world_chat_task.read_clipboard', side_effect=fake_read):
+            WorldChatTask.paste_verified(task, '招人测试')
+
+        self.assertGreaterEqual(task._chord.call_args_list.count(unittest.mock.call('c')), 2)
+        self.assertIn('paste_verified', [c.args[0] for c in task._event.call_args_list])
 
     def test_preserved_clipboard_restores_residual_sentinel_even_if_sequence_changed(self):
         from src.world_chat import clipboard_bridge as cb
@@ -407,6 +447,597 @@ class ClipboardConflictResilienceTests(unittest.TestCase):
         self.assertEqual(clip.restored.data_map.get('text/plain'), '原有内容'.encode('utf-8'))
         for fmt in cb._CLIPBOARD_SUPPRESS_FORMATS:
             self.assertEqual(clip.restored.data_map.get(fmt), cb._DWORD_ZERO)
+
+
+class WorldChatSmartRecoveryTests(unittest.TestCase):
+    def _make_run_task(self, *, count=3, continuous=False, interval=0.5, smart_recovery=None):
+        interaction = type('PynputInteraction', (), {'clickable': lambda self: True, 'send_key_up': Mock()})()
+        clock = [0.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        task = SimpleNamespace(
+            name='世界频道自动发言',
+            config={'发言文字': '组队招人', '发送间隔（秒）': interval, '持续发送': continuous, '发送次数': count, '粘贴后复制核对': False},
+            enabled=True, paused=False, exit_is_set=lambda: False,
+            executor=SimpleNamespace(
+                interaction=interaction, paused=False, check_enabled=Mock(),
+                feature_set=SimpleNamespace(process_data=Mock()),
+            ),
+            _verify_target=Mock(), activate_target=Mock(return_value=True),
+            info_set=Mock(), _event=Mock(), _evidence=Mock(), _release_ctrl=Mock(),
+            notification=Mock(), disable=Mock(),
+            now=lambda: clock[0], wait=Mock(side_effect=advance),
+            next_frame=Mock(return_value=np.ones((100, 200, 3), np.uint8)),
+            click=Mock(), send_key=Mock(),
+            _detect=Mock(return_value=ChatView(True, True, False, 'send')),
+            _is_main=Mock(return_value=False),
+            _find=Mock(return_value=None),
+            smart_recovery=smart_recovery,
+            _custom_smart_recovery=smart_recovery is not None,
+        )
+        return task
+
+    def test_popup_obstruction_triggers_ai_recovery_and_resumes_remaining_count(self):
+        from src.recovery import InterruptionKind, RecoveryOutcome
+
+        captured_expected = []
+        recovery_mgr = Mock()
+        recovery_mgr.reset_intervention_count = Mock()
+
+        def fake_recover_obstruction(**kwargs):
+            captured_expected.append(kwargs['expected_state'])
+            return RecoveryOutcome(
+                recovered=True,
+                kind=InterruptionKind.GAME_OBSTRUCTION,
+                tier='L2_ai',
+                reason='已关闭活动弹窗并回到主界面',
+            )
+
+        recovery_mgr.recover_obstruction.side_effect = fake_recover_obstruction
+        task = self._make_run_task(count=3, smart_recovery=recovery_mgr)
+
+        # Simulated backend hooks for WorldChatFlow:
+        # Round 1 sends 1 message, then popup obscures chat before message 2.
+        # Round 2 re-prepares world chat and sends remaining 2 messages (total = 3).
+        prepared = [0]
+        pasted = []
+        submitted = [0]
+
+        def prepare_chat():
+            prepared[0] += 1
+
+        def paste_verified(text):
+            if submitted[0] == 1 and prepared[0] == 1:
+                raise ChatStopped('已离开世界聊天发送界面，停止发言')
+            pasted.append(text)
+
+        def submit_once():
+            submitted[0] += 1
+
+        def verify_submission():
+            task._submission_pending = False
+            task._last_submitted_at = task.now()
+
+        task.prepare_chat = prepare_chat
+        task.paste_verified = paste_verified
+        task.submit_once = submit_once
+        task.verify_submission = verify_submission
+        task.require_world = Mock()
+        task.monitor_world = Mock()
+        task.sent_status = MethodType(WorldChatTask.sent_status, task)
+
+        with patch('src.world_chat.world_chat_task.Path.mkdir'), \
+             patch('src.world_chat.clipboard_bridge.on_ui'):
+            self.assertTrue(WorldChatTask.run(task))
+
+        recovery_mgr.recover_obstruction.assert_called_once()
+        self.assertIn('严禁点击发送按钮', captured_expected[0])
+        self.assertEqual(prepared[0], 2)
+        self.assertEqual(pasted, ['组队招人', '组队招人', '组队招人'])
+        self.assertEqual(submitted[0], 3)
+        sent_counts = [c.args[1] for c in task.info_set.call_args_list if c.args[0] == '已发送次数']
+        self.assertEqual(sent_counts, [0, 1, 2, 3])
+        # Notifications: 1 AI self-heal + 1 completion (3/3)
+        self.assertEqual(task.notification.call_count, 2)
+        self.assertIn('AI 自愈恢复', task.notification.call_args_list[0].args[0])
+        self.assertIn('1/3', task.notification.call_args_list[0].args[0])
+        self.assertIn('3/3', task.notification.call_args_list[1].args[0])
+
+    def test_paste_failure_triggers_ai_recovery_without_precheck_short_circuit(self):
+        from src.recovery import InterruptionKind, RecoveryOutcome
+
+        verify_results = []
+        recovery_mgr = Mock()
+        recovery_mgr.reset_intervention_count = Mock()
+
+        def fake_recover_obstruction(**kwargs):
+            verify_fn = kwargs['verify_resumable']
+            frame = np.ones((100, 200, 3), np.uint8)
+            # Pre-check (call 0) must return False for paste failure so AI inspects frame.
+            verify_results.append(verify_fn(frame))
+            # Post-action check (call 1) returns True when full world chat is verified.
+            verify_results.append(verify_fn(frame))
+            return RecoveryOutcome(
+                recovered=True,
+                kind=InterruptionKind.GAME_OBSTRUCTION,
+                tier='L2_ai',
+                reason='关闭遮挡输入框的小弹窗',
+            )
+
+        recovery_mgr.recover_obstruction.side_effect = fake_recover_obstruction
+        task = self._make_run_task(count=1, smart_recovery=recovery_mgr)
+
+        attempts = [0]
+
+        def paste_verified(text):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise ChatError('输入框仍为空，未点击发送')
+
+        task.prepare_chat = Mock()
+        task.paste_verified = paste_verified
+        task.submit_once = Mock()
+        task.verify_submission = Mock()
+        task.require_world = Mock()
+        task.monitor_world = Mock()
+        task.sent_status = MethodType(WorldChatTask.sent_status, task)
+
+        with patch('src.world_chat.world_chat_task.Path.mkdir'), \
+             patch('src.world_chat.clipboard_bridge.on_ui'):
+            self.assertTrue(WorldChatTask.run(task))
+
+        self.assertEqual(verify_results, [False, True])
+        self.assertEqual(attempts[0], 2)
+        task.submit_once.assert_called_once()
+
+    def test_ai_hard_guardrails_block_send_button_click_and_chat_enter_key(self):
+        frame = np.ones((100, 200, 3), np.uint8)
+        send_box = SimpleNamespace(x=150, y=70, width=30, height=20)
+        task = self._make_run_task()
+        task._last_frame = frame
+        task._find = Mock(return_value=send_box)
+        task._detect = Mock(return_value=ChatView(True, True, False, send_box))
+
+        # Clicking inside send button area (165, 80) => nx=0.825, ny=0.80 must be blocked.
+        with self.assertRaisesRegex(RuntimeError, '禁止 AI 点击聊天发送按钮'):
+            WorldChatTask._ai_execute_click(task, 0.825, 0.80)
+        task.click.assert_not_called()
+
+        # Clicking a popup close button far away (20, 20) => nx=0.10, ny=0.20 is allowed.
+        WorldChatTask._ai_execute_click(task, 0.10, 0.20)
+        task.click.assert_called_once_with(20, 20)
+
+        # Pressing Enter while chat panel is open must be blocked.
+        with self.assertRaisesRegex(RuntimeError, '禁止 AI 按回车键'):
+            WorldChatTask._ai_execute_key(task, 'enter')
+        task.send_key.assert_not_called()
+
+        # Pressing Esc to close popup is allowed.
+        WorldChatTask._ai_execute_key(task, 'esc')
+        task.send_key.assert_called_once_with('esc', down_time=.10)
+
+    def test_manual_stop_and_pause_never_trigger_ai_recovery(self):
+        from ok.task.exceptions import TaskDisabledException
+
+        for mode in ('disabled', 'paused'):
+            with self.subTest(mode=mode):
+                recovery_mgr = Mock()
+                recovery_mgr.reset_intervention_count = Mock()
+                task = self._make_run_task(count=2, smart_recovery=recovery_mgr)
+                if mode == 'paused':
+                    task.paused = True
+                flow = Mock()
+                flow.sent = 0
+                flow.run.side_effect = (
+                    TaskDisabledException() if mode == 'disabled' else ChatStopped('任务已停止或暂停')
+                )
+                with patch('src.world_chat.world_chat_task.Path.mkdir'), \
+                     patch('src.world_chat.clipboard_bridge.on_ui'), \
+                     patch('src.world_chat.world_chat_task.WorldChatFlow', return_value=flow):
+                    self.assertFalse(WorldChatTask.run(task))
+                recovery_mgr.recover_obstruction.assert_not_called()
+                recovery_mgr.recover_focus.assert_not_called()
+
+    def test_uncertain_submission_never_triggers_ai_or_retries(self):
+        recovery_mgr = Mock()
+        recovery_mgr.reset_intervention_count = Mock()
+        task = self._make_run_task(count=2, smart_recovery=recovery_mgr)
+        task.prepare_chat = Mock()
+        task.paste_verified = Mock()
+        task.require_world = Mock(return_value=ChatView(True, True, False, 'send'))
+        task.monitor_world = Mock()
+        task._check_active = Mock(return_value=False)
+        task._click_control = Mock()
+        task.submit_once = MethodType(WorldChatTask.submit_once, task)
+        task.verify_submission = Mock(side_effect=ChatError('点击后输入框未清空；发送结果不确定，停止且不重试'))
+
+        with patch('src.world_chat.world_chat_task.Path.mkdir'), \
+             patch('src.world_chat.clipboard_bridge.on_ui'):
+            self.assertFalse(WorldChatTask.run(task))
+
+        recovery_mgr.recover_obstruction.assert_not_called()
+        recovery_mgr.recover_focus.assert_not_called()
+        task._click_control.assert_called_once_with('send', down_time=.08)
+
+    def test_focus_loss_recovers_via_l1_without_ai_notification(self):
+        from src.recovery import InterruptionKind, RecoveryOutcome
+
+        recovery_mgr = Mock()
+        recovery_mgr.reset_intervention_count = Mock()
+        focused = [False]
+
+        def fake_recover_focus(**kwargs):
+            focused[0] = True
+            return RecoveryOutcome(
+                recovered=True,
+                kind=InterruptionKind.SYSTEM_FOCUS_LOSS,
+                tier='L1_refocus',
+                reason='非人工失焦已自动切回游戏窗口',
+            )
+
+        recovery_mgr.recover_focus.side_effect = fake_recover_focus
+        task = self._make_run_task(count=1, smart_recovery=recovery_mgr)
+        task.executor.interaction = type('PynputInteraction', (), {'clickable': lambda self: focused[0]})()
+        task._run_interaction = task.executor.interaction
+        task._check_active = MethodType(WorldChatTask._check_active, task)
+
+        recovered = task._check_active()
+        self.assertTrue(recovered)
+        recovery_mgr.recover_focus.assert_called_once()
+        recovery_mgr.recover_obstruction.assert_not_called()
+        task.notification.assert_not_called()
+
+    def test_verify_world_chat_resumable_uses_detect_and_is_main(self):
+        task = self._make_run_task()
+        frame = np.ones((100, 200, 3), np.uint8)
+
+        task._detect.return_value = ChatView(False, False, False, None)
+        task._is_main.return_value = False
+        self.assertFalse(WorldChatTask._verify_world_chat_resumable(task, frame))
+
+        task._is_main.return_value = True
+        self.assertTrue(WorldChatTask._verify_world_chat_resumable(task, frame))
+
+        task._is_main.return_value = False
+        task._detect.return_value = ChatView(True, False, False, None)
+        self.assertTrue(WorldChatTask._verify_world_chat_resumable(task, frame))
+        self.assertFalse(WorldChatTask._verify_world_chat_resumable(task, frame, require_full_world=True))
+
+        task._detect.return_value = ChatView(True, True, False, 'send')
+        self.assertTrue(WorldChatTask._verify_world_chat_resumable(task, frame, require_full_world=True))
+
+    def test_manual_focus_switch_marks_manual_stop_without_ai(self):
+        from src.recovery import InterruptionKind, RecoveryOutcome
+
+        recovery_mgr = Mock()
+        recovery_mgr.reset_intervention_count = Mock()
+        recovery_mgr.recover_focus.return_value = RecoveryOutcome(
+            recovered=False,
+            kind=InterruptionKind.MANUAL_FOCUS_SWITCH,
+            tier='L0_manual_switch',
+            reason='检测到人工主动切窗，且未启用自动切回',
+            manual=True,
+        )
+        task = self._make_run_task(count=2, smart_recovery=recovery_mgr)
+        task.executor.interaction = type('PynputInteraction', (), {'clickable': lambda self: False})()
+        task.prepare_chat = Mock(side_effect=lambda: WorldChatTask._check_active(task))
+        task.paste_verified = Mock()
+        task.submit_once = Mock()
+        task.verify_submission = Mock()
+        task.require_world = Mock()
+        task.monitor_world = Mock()
+
+        with patch('src.world_chat.world_chat_task.Path.mkdir'), \
+             patch('src.world_chat.clipboard_bridge.on_ui'):
+            self.assertFalse(WorldChatTask.run(task))
+
+        recovery_mgr.recover_focus.assert_called_once()
+        recovery_mgr.recover_obstruction.assert_not_called()
+        task.notification.assert_called_once()
+        kwargs = task.notification.call_args.kwargs
+        self.assertFalse(kwargs['error'])
+        self.assertIn('params', kwargs)
+
+    def test_continuous_mode_preserves_total_sent_across_ai_recovery(self):
+        from ok.task.exceptions import TaskDisabledException
+        from src.recovery import InterruptionKind, RecoveryOutcome
+
+        recovery_mgr = Mock()
+        recovery_mgr.reset_intervention_count = Mock()
+        recovery_mgr.recover_obstruction.return_value = RecoveryOutcome(
+            recovered=True,
+            kind=InterruptionKind.GAME_OBSTRUCTION,
+            tier='L2_ai',
+            reason='关闭弹窗恢复聊天',
+        )
+        task = self._make_run_task(continuous=True, smart_recovery=recovery_mgr)
+        submitted = [0]
+        prepared = [0]
+
+        def prepare_chat():
+            prepared[0] += 1
+
+        def paste_verified(text):
+            if submitted[0] == 2 and prepared[0] == 1:
+                raise ChatStopped('已离开世界聊天发送界面，停止发言')
+            if submitted[0] == 3:
+                raise TaskDisabledException()
+
+        def submit_once():
+            submitted[0] += 1
+
+        task.prepare_chat = prepare_chat
+        task.paste_verified = paste_verified
+        task.submit_once = submit_once
+        task.verify_submission = Mock()
+        task.require_world = Mock()
+        task.monitor_world = Mock()
+        task.sent_status = MethodType(WorldChatTask.sent_status, task)
+
+        with patch('src.world_chat.world_chat_task.Path.mkdir'), \
+             patch('src.world_chat.clipboard_bridge.on_ui'):
+            self.assertFalse(WorldChatTask.run(task))
+
+        sent_counts = [c.args[1] for c in task.info_set.call_args_list if c.args[0] == '已发送次数']
+        self.assertEqual(sent_counts, [0, 1, 2, 3])
+        self.assertEqual(recovery_mgr.recover_obstruction.call_count, 1)
+        # Final manual stop notification preserves total sent = 3
+        self.assertIn('已发送 3 条', task.notification.call_args_list[-1].args[0])
+
+
+class PrivateMessageAlertTests(unittest.TestCase):
+    @staticmethod
+    def _world_tab_box(width: int, height: int):
+        scale_x = width / 2560.0
+        scale_y = height / 1440.0
+        return SimpleNamespace(
+            x=round(130 * scale_x),
+            y=round(130 * scale_y),
+            width=round(207 * scale_x),
+            height=round(66 * scale_y),
+        )
+
+    def _make_chat_frame(
+        self,
+        width: int,
+        height: int,
+        *,
+        with_badge: bool = False,
+        badge_bgr=(62, 84, 137),
+        bg_bgr=(112, 86, 62),
+    ):
+        # Cool dark-blue chat navigation backdrop matching real 16:9 ok-nsh UI (R - B <= -5).
+        frame = np.empty((height, width, 3), dtype=np.uint8)
+        frame[:, :] = bg_bgr
+        if with_badge:
+            tab = self._world_tab_box(width, height)
+            x1 = max(0, tab.x - round(tab.width * 0.24))
+            x2 = min(width, max(x1 + 1, tab.x - round(tab.width * 0.01)))
+            y1 = max(0, tab.y + round(tab.height * 0.08))
+            y2 = min(height, tab.y + round(tab.height * 0.92))
+            roi_w = x2 - x1
+            roi_h = y2 - y1
+            cx = x1 + roi_w // 2
+            cy = y1 + roi_h // 2
+            rx = max(3, round(roi_w * 0.36))
+            ry = max(3, round(roi_h * 0.34))
+            yy, xx = np.ogrid[:height, :width]
+            circle = ((xx - cx) / float(rx)) ** 2 + ((yy - cy) / float(ry)) ** 2 <= 1.0
+            frame[circle] = badge_bgr
+        return frame
+
+    def _make_task(self, *, width: int = 2560, height: int = 1440, config=None, clock=None):
+        tab = self._world_tab_box(width, height)
+        clock_ref = clock if clock is not None else [100.0]
+        task = SimpleNamespace(
+            name='世界频道自动发言',
+            config=dict(config) if config is not None else {
+                '私聊未读提醒': True,
+                '未读重复提醒间隔（分钟）': 60.0,
+            },
+            enabled=True,
+            paused=False,
+            exit_is_set=lambda: False,
+            _stop_reason=None,
+            executor=SimpleNamespace(
+                paused=False,
+                check_enabled=Mock(),
+                interaction=SimpleNamespace(clickable=lambda: True, send_key_up=Mock()),
+            ),
+            _verify_target=Mock(),
+            next_frame=Mock(),
+            _last_frame=None,
+            _region=Mock(side_effect=lambda name, frame: tab if name == 'box_world_tab' else 'input_box'),
+            click=Mock(),
+            _event=Mock(),
+            wait=Mock(),
+            now=lambda: clock_ref[0],
+            _detect=Mock(return_value=ChatView(True, True, False, 'send')),
+            notification=Mock(),
+        )
+        for name in (
+            '_check_active',
+            '_frame',
+            'require_world',
+            'monitor_world',
+            '_reset_private_message_alert_state',
+            '_detect_private_message_badge',
+            '_check_private_message_alert',
+        ):
+            setattr(task, name, MethodType(getattr(WorldChatTask, name), task))
+        return task, clock_ref
+
+    def test_default_config_and_validate_config_for_pm_alert(self):
+        from ok import BaseTask
+
+        def fake_base_init(self_task, *args, **kwargs):
+            self_task.default_config = {}
+            self_task.config_description = {}
+            self_task.config_type = {}
+
+        with patch.object(BaseTask, '__init__', fake_base_init):
+            task = WorldChatTask()
+
+        self.assertTrue(task.default_config['私聊未读提醒'])
+        self.assertEqual(task.default_config['未读重复提醒间隔（分钟）'], 60.0)
+        self.assertEqual(task.config_type['未读重复提醒间隔（分钟）'], {'min': 1, 'max': 1440})
+        self.assertIsNone(task.validate_config('未读重复提醒间隔（分钟）', 1))
+        self.assertIsNone(task.validate_config('未读重复提醒间隔（分钟）', 60.0))
+        self.assertIsNone(task.validate_config('未读重复提醒间隔（分钟）', 1440))
+        for invalid in (0, -10, 1441, True, False, '60', float('nan'), float('inf')):
+            with self.subTest(invalid=invalid):
+                self.assertIsInstance(task.validate_config('未读重复提醒间隔（分钟）', invalid), str)
+
+    def test_badge_detection_scales_across_16_9_resolutions_with_zero_cool_false_positives(self):
+        for width, height in ((2560, 1440), (1920, 1080), (1280, 720)):
+            with self.subTest(resolution=f'{width}x{height}'):
+                task, _ = self._make_task(width=width, height=height)
+                cool_frame = self._make_chat_frame(width, height, with_badge=False)
+                warm_frame = self._make_chat_frame(width, height, with_badge=True)
+                bright_orange_frame = self._make_chat_frame(
+                    width, height, with_badge=True, badge_bgr=(40, 115, 235)
+                )
+                self.assertFalse(task._detect_private_message_badge(cool_frame))
+                self.assertTrue(task._detect_private_message_badge(warm_frame))
+                self.assertTrue(task._detect_private_message_badge(bright_orange_frame))
+
+    def test_badge_detection_handles_missing_anchor_and_invalid_frames_safely(self):
+        task, _ = self._make_task()
+        valid_frame = self._make_chat_frame(1920, 1080, with_badge=True)
+
+        for bad_frame in (None, 'not-a-frame', np.zeros((10, 10), np.uint8), np.zeros((0, 10, 3), np.uint8)):
+            with self.subTest(bad_frame=type(bad_frame).__name__):
+                self.assertFalse(task._detect_private_message_badge(bad_frame))
+
+        for bad_region in (
+            Mock(return_value=None),
+            Mock(return_value='input_box'),
+            Mock(return_value=SimpleNamespace(x=10, y=10, width=0, height=20)),
+            Mock(side_effect=KeyError('missing box_world_tab')),
+        ):
+            with self.subTest(bad_region=bad_region):
+                task._region = bad_region
+                self.assertFalse(task._detect_private_message_badge(valid_frame))
+
+    def test_single_frame_flicker_does_not_alert_and_two_consecutive_frames_alert_immediately(self):
+        task, clock = self._make_task(width=1920, height=1080)
+        cool = self._make_chat_frame(1920, 1080, with_badge=False)
+        warm = self._make_chat_frame(1920, 1080, with_badge=True)
+
+        with patch('src.world_chat.world_chat_task.notify_task_event') as notify_mock:
+            # Single warm frame -> cool frame -> single warm frame: must NOT alert.
+            self.assertFalse(task._check_private_message_alert(warm))
+            clock[0] += 0.2
+            self.assertFalse(task._check_private_message_alert(cool))
+            clock[0] += 0.2
+            self.assertFalse(task._check_private_message_alert(warm))
+            notify_mock.assert_not_called()
+
+            # Second consecutive warm frame: immediately alerts with status and frame.
+            clock[0] += 0.2
+            self.assertTrue(task._check_private_message_alert(warm))
+            notify_mock.assert_called_once()
+            kwargs = notify_mock.call_args.kwargs
+            self.assertEqual(kwargs['status'], '有人私聊询问')
+            self.assertIs(kwargs['frame'], warm)
+            self.assertFalse(kwargs['error'])
+            self.assertFalse(kwargs['manual_stop'])
+
+    def test_repeat_alert_suppressed_within_one_hour_and_fires_after_one_hour(self):
+        task, clock = self._make_task(width=2560, height=1440)
+        cool = self._make_chat_frame(2560, 1440, with_badge=False)
+        warm = self._make_chat_frame(2560, 1440, with_badge=True)
+
+        with patch('src.world_chat.world_chat_task.notify_task_event') as notify_mock:
+            self.assertFalse(task._check_private_message_alert(warm))
+            self.assertTrue(task._check_private_message_alert(warm))
+            self.assertEqual(notify_mock.call_count, 1)
+
+            # Still within 1 hour (3599s elapsed) -> suppressed.
+            clock[0] += 1800.0
+            self.assertFalse(task._check_private_message_alert(warm))
+            # Single-frame miss flicker does NOT reset active alert or trigger early repeat.
+            clock[0] += 1.0
+            self.assertFalse(task._check_private_message_alert(cool))
+            clock[0] += 1798.0
+            self.assertFalse(task._check_private_message_alert(warm))
+            self.assertEqual(notify_mock.call_count, 1)
+
+            # Full 1 hour (3600s) elapsed since first alert -> repeat alert fires.
+            clock[0] += 1.0
+            self.assertTrue(task._check_private_message_alert(warm))
+            self.assertEqual(notify_mock.call_count, 2)
+            self.assertEqual(notify_mock.call_args.kwargs['status'], '有人私聊询问')
+            self.assertIs(notify_mock.call_args.kwargs['frame'], warm)
+
+            # Immediately after repeat alert -> suppressed again.
+            clock[0] += 10.0
+            self.assertFalse(task._check_private_message_alert(warm))
+            self.assertEqual(notify_mock.call_count, 2)
+
+    def test_badge_cleared_for_two_frames_resets_and_retriggers_immediately(self):
+        task, clock = self._make_task(width=1280, height=720)
+        cool = self._make_chat_frame(1280, 720, with_badge=False)
+        warm = self._make_chat_frame(1280, 720, with_badge=True)
+
+        with patch('src.world_chat.world_chat_task.notify_task_event') as notify_mock:
+            # First alert confirmed on 2 consecutive frames.
+            self.assertFalse(task._check_private_message_alert(warm))
+            self.assertTrue(task._check_private_message_alert(warm))
+            self.assertEqual(notify_mock.call_count, 1)
+
+            # 1 miss frame is not enough to reset.
+            clock[0] += 5.0
+            self.assertFalse(task._check_private_message_alert(cool))
+            self.assertTrue(task._pm_badge_active)
+
+            # 2nd consecutive miss frame clears and resets state immediately.
+            clock[0] += 5.0
+            self.assertFalse(task._check_private_message_alert(cool))
+            self.assertFalse(task._pm_badge_active)
+            self.assertIsNone(task._pm_last_notified_at)
+
+            # New badge appears well within 1 hour -> 2 consecutive frames trigger immediately.
+            clock[0] += 10.0
+            self.assertFalse(task._check_private_message_alert(warm))
+            clock[0] += 0.2
+            self.assertTrue(task._check_private_message_alert(warm))
+            self.assertEqual(notify_mock.call_count, 2)
+
+    def test_disabled_switch_never_alerts(self):
+        task, clock = self._make_task(
+            width=1920,
+            height=1080,
+            config={'私聊未读提醒': False, '未读重复提醒间隔（分钟）': 60.0},
+        )
+        warm = self._make_chat_frame(1920, 1080, with_badge=True)
+
+        with patch('src.world_chat.world_chat_task.notify_task_event') as notify_mock:
+            for _ in range(5):
+                self.assertFalse(task._check_private_message_alert(warm))
+                clock[0] += 1.0
+            notify_mock.assert_not_called()
+
+    def test_notification_exception_never_interrupts_world_chat_monitor_or_send(self):
+        task, clock = self._make_task(width=1920, height=1080)
+        warm = self._make_chat_frame(1920, 1080, with_badge=True)
+        task.next_frame.return_value = warm
+        task.prepare_chat = Mock()
+        task.paste_verified = Mock(side_effect=lambda text: task.require_world(send_target=False))
+        task.submit_once = Mock(side_effect=lambda: task.require_world())
+        task.verify_submission = Mock()
+        task.sent_status = Mock()
+        task.wait = Mock(side_effect=lambda sec: clock.__setitem__(0, clock[0] + sec))
+
+        with patch('src.world_chat.world_chat_task.notify_task_event', side_effect=RuntimeError('notify boom')) as notify_mock:
+            flow = WorldChatFlow(task, ChatSettings('招人测试', interval=0.3, count=2))
+            sent = flow.run()
+
+        self.assertEqual(sent, 2)
+        self.assertEqual(task.submit_once.call_count, 2)
+        self.assertGreaterEqual(notify_mock.call_count, 1)
 
 
 if __name__=='__main__': unittest.main(verbosity=2)

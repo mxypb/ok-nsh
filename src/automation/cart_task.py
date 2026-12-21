@@ -26,6 +26,24 @@ DEFAULT_GOAL = 20000
 ATTACK_HOLD_SECONDS = 5.0
 
 
+def _is_cart_manual_stop(task) -> bool:
+    if getattr(task, "_last_interruption_manual", False):
+        return True
+    exit_fn = getattr(task, "exit_is_set", None)
+    if callable(exit_fn) and exit_fn():
+        return True
+    if not getattr(task, "enabled", True) or getattr(task, "paused", False):
+        return True
+    executor = getattr(task, "executor", None)
+    if executor is not None:
+        if getattr(executor, "paused", False):
+            return True
+        job = getattr(executor, "current_job", None)
+        if job is not None and getattr(job, "cancel_requested", False):
+            return True
+    return False
+
+
 class NshmCartTask(BaseTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -58,13 +76,43 @@ class NshmCartTask(BaseTask):
             activate_game(self.executor.interaction)
             backend = OkCartBackend(self)
             with backend:
+                consecutive_passive_resumes = 0
                 while True:
-                    result = run_cart_attack(backend, goal)
+                    try:
+                        result = run_cart_attack(backend, goal)
+                    except FrameUnavailable as error:
+                        self._last_frame = backend.last_frame
+                        backend.release_attack()
+                        if backend._smart_recovery_active() and not _is_cart_manual_stop(self):
+                            outcome = backend.try_ai_recover_obstruction(
+                                expected_state="八荒会战战场界面，能清晰识别战场金戈点与目标血条，无未知弹窗遮挡",
+                                reason=f"frame_unavailable: {error}",
+                            )
+                            if outcome is not None and outcome.recovered:
+                                if outcome.tier == "L2_ai":
+                                    consecutive_passive_resumes = 0
+                                    notify_task_event(
+                                        self,
+                                        status="AI 自愈恢复",
+                                        detail=outcome.reason or "AI 视觉接管已恢复战场画面，继续当前金戈点目标",
+                                        title=self.name,
+                                        progress=f"目标金戈点 {goal}",
+                                        error=False,
+                                        manual_stop=False,
+                                    )
+                                else:
+                                    consecutive_passive_resumes += 1
+                                    if consecutive_passive_resumes > 1:
+                                        raise
+                                continue
+                            if outcome is not None and outcome.manual:
+                                self._last_interruption_manual = True
+                        raise
                     self._last_frame = backend.last_frame
                     if (
                         result.reason in {"outside", "unreadable"}
                         and backend._smart_recovery_active()
-                        and not self._last_interruption_manual
+                        and not _is_cart_manual_stop(self)
                     ):
                         backend.release_attack()
                         outcome = backend.try_ai_recover_obstruction(
@@ -73,6 +121,7 @@ class NshmCartTask(BaseTask):
                         )
                         if outcome is not None and outcome.recovered:
                             if outcome.tier == "L2_ai":
+                                consecutive_passive_resumes = 0
                                 notify_task_event(
                                     self,
                                     status="AI 自愈恢复",
@@ -82,6 +131,10 @@ class NshmCartTask(BaseTask):
                                     error=False,
                                     manual_stop=False,
                                 )
+                            else:
+                                consecutive_passive_resumes += 1
+                                if consecutive_passive_resumes > 1:
+                                    break
                             continue
                         if outcome is not None and outcome.manual:
                             self._last_interruption_manual = True
@@ -112,7 +165,7 @@ class NshmCartTask(BaseTask):
             )
             raise
         except (FrameUnavailable, OSError, RuntimeError, ValueError) as error:
-            manual_stop = bool(getattr(self, "_last_interruption_manual", False))
+            manual_stop = _is_cart_manual_stop(self)
             self.info_set("状态", f"已停止：{error}")
             notify_task_event(
                 self,

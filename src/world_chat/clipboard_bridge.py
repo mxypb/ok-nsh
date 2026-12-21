@@ -9,6 +9,8 @@ _CLIPBOARD_SUPPRESS_FORMATS = (
     "CanUploadToCloudClipboard",
 )
 _DWORD_ZERO = b"\x00\x00\x00\x00"
+# Legacy sentinel prefix from older versions: never written anymore, but still
+# recognized during restore() so any leftover clipboard entry is cleaned up.
 _SENTINEL_PREFIX = "ok-script-clipboard-check-"
 
 
@@ -48,25 +50,6 @@ def set_clipboard_text(task, text):
         QApplication.clipboard().setMimeData(_build_private_text_mime(text))
         return win32clipboard.GetClipboardSequenceNumber()
     return on_ui(task, put)
-
-
-def replace_owned_text(task, sequence, expected, replacement):
-    """Only begin the copy probe while our pasted clipboard text is still present.
-
-    Third-party clipboard managers (e.g. uTools / Ditto / Windows history) may
-    inspect or normalize clipboard formats and bump the Win32 sequence number
-    without altering the text itself; rely on the text match so harmless
-    monitor activity does not abort sending.
-    """
-    def replace():
-        import win32clipboard
-        from PySide6.QtWidgets import QApplication
-        clipboard = QApplication.clipboard()
-        if clipboard.text() != expected:
-            return None
-        clipboard.setMimeData(_build_private_text_mime(replacement))
-        return win32clipboard.GetClipboardSequenceNumber()
-    return on_ui(task, replace)
 
 
 @contextmanager
