@@ -548,6 +548,7 @@ class OkFarmBackend:
             release_inputs=self.task._release_w,
             recent_events=recent,
             run_dir=getattr(self.task, "_run_dir", None),
+            force_consult_first=True,
         )
 
     def _ai_fallback(self, error):

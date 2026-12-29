@@ -171,6 +171,13 @@ class DailyFlow:
                 current = self._wait_refresh(slot, previous)
                 if current.titles[slot] == previous:
                     unchanged[slot] += 1
+                    if unchanged[slot] == max(1, self.settings.max_unchanged_refreshes - 1):
+                        clear = getattr(self.backend, "clear_obstruction", None)
+                        if callable(clear) and clear():
+                            self._sleep(.35)
+                            current = self._observe()
+                            unchanged[slot] = max(0, unchanged[slot] - 1)
+                            continue
                     if unchanged[slot] >= self.settings.max_unchanged_refreshes:
                         raise DailyError("refresh_unchanged", f"第 {slot + 1} 个卡位连续刷新后标题未变化")
                 else:
@@ -288,6 +295,7 @@ class DailyFlow:
         claim(slot)
         deadline = self.backend.now() + self.settings.claim_timeout
         popup_dismissed = False
+        unknown_clears = 0
         while True:
             current = self._observe(full=True)
             if current.page == "daily":
@@ -299,6 +307,13 @@ class DailyFlow:
                 dismiss = getattr(self.backend, "dismiss_claim_reward", None)
                 if not popup_dismissed and callable(dismiss):
                     popup_dismissed = bool(dismiss())
+                if not popup_dismissed and unknown_clears < 2 and self.backend.now() < deadline:
+                    clear = getattr(self.backend, "clear_obstruction", None)
+                    if callable(clear):
+                        unknown_clears += 1
+                        if clear():
+                            self._sleep(.35)
+                            continue
             else:
                 raise DailyError("page_lost", "领奖后离开青崖书，停止操作")
             if self.backend.now() >= deadline:

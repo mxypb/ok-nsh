@@ -448,13 +448,22 @@ class OkDailyBackend:
                 return False
             if error_state == "affection_return" and obs.page in {"affection", "meeting", "gift_grid", "gift_confirm"}:
                 return False
+            if error_state == "obstruction" and obs.page == "daily":
+                return self._daily_titles_readable(frame)
             expected_page = OkDailyActivityBackend.CLICK_PAGES.get(error_state)
             if expected_page is not None and obs.page == expected_page and error_state not in obs.targets:
                 return False
             return True
         return False
 
-    def try_ai_recover_obstruction(self, *, expected_state: str, reason: str = "", error_state: str = ""):
+    def try_ai_recover_obstruction(
+        self,
+        *,
+        expected_state: str,
+        reason: str = "",
+        error_state: str = "",
+        force_consult_first: bool = True,
+    ):
         if not self._smart_recovery_active():
             return None
         recent = list(getattr(self.task, "_recent_events", ()))
@@ -477,6 +486,7 @@ class OkDailyBackend:
             wait_fn=self.sleep,
             recent_events=recent,
             run_dir=getattr(self.task, "_run_dir", None),
+            force_consult_first=force_consult_first,
         )
         if outcome is not None and outcome.recovered:
             self._title_cache.clear()
@@ -758,8 +768,10 @@ class OkDailyBackend:
             self.task._event("obstruction_clear_unavailable")
             if self._smart_recovery_active():
                 outcome = self.try_ai_recover_obstruction(
-                    expected_state="逆水寒青崖书界面或主界面，清理遮挡弹窗",
+                    expected_state="逆水寒青崖书界面或主界面，无任何弹窗或奖励浮层遮挡",
                     reason="确定性弹窗清理未找到关闭目标",
+                    error_state="obstruction",
+                    force_consult_first=True,
                 )
                 if outcome is not None and outcome.recovered:
                     if outcome.tier == "L2_ai":
@@ -903,6 +915,46 @@ class OkDailyActivityBackend(OkDailyBackend):
                          x=target.x, y=target.y, confidence=target.confidence)
         self._click_point(target.x + target.width // 2, target.y + target.height // 2)
         self._check_input()
+
+    def clear_activity_obstruction(self, state: str, obs) -> bool:
+        """Dismiss known overlays first, then fall back to AI when stalled in an activity wait."""
+        if obs.page == "unknown":
+            for key in ("reward_popup_dismiss", "close_main_menu"):
+                target = obs.targets.get(key)
+                if target is not None:
+                    self._check_input()
+                    self.task._event("activity_obstruction_dismiss", state=state, key=key)
+                    self._click_point(target.x + target.width // 2, target.y + target.height // 2)
+                    self._check_input()
+                    return True
+        if self.task._vision.obstruction_clear_target(self.task._last_frame) is not None:
+            if self.clear_obstruction():
+                return True
+        if not self._smart_recovery_active():
+            return False
+        expected_page = self.CLICK_PAGES.get(state)
+        page_desc = _ACTIVITY_PAGES_ZH.get(expected_page, "当前日课活动界面") if expected_page else "青崖书、日课活动或主界面"
+        outcome = self.try_ai_recover_obstruction(
+            expected_state=f"逆水寒{page_desc}，已关闭所有突发弹窗/广告/邀请/奖励浮层且目标控件清晰可见",
+            reason=f"日课等待 {state} 时画面滞留于 {obs.page}",
+            error_state=state,
+            force_consult_first=True,
+        )
+        if outcome is not None and outcome.recovered:
+            if outcome.tier == "L2_ai":
+                notify_task_event(
+                    self.task,
+                    status="AI 自愈恢复",
+                    detail=outcome.reason or "AI 视觉接管已清理活动途中弹窗，继续执行日课",
+                    title="青崖书 AI 自愈恢复",
+                    error=False,
+                    manual_stop=False,
+                )
+            return True
+        if outcome is not None and outcome.manual:
+            setattr(self.task, "_last_interruption_manual", True)
+            raise DailyActivityError("stopped", outcome.reason or "检测到人工操作，任务已停止")
+        return False
 
     def press_key(self, key):
         if key not in {"f1", "f2", "esc", "enter"}:

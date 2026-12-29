@@ -266,3 +266,40 @@ msgstr "Tool Key"
 
 msgid "In Game Hotkey for Skills"
 msgstr "In-Game Hotkeys for Skills"
+
+
+msgid "自动激情战场"
+msgstr "Auto Passion Battlefield"
+
+msgid "主界面按 Esc 进入竞技激情战场匹配并空格就位；倒计时结束后 W+Tab 寻敌，锁定后松开移动并持续按住 E，失锁后 WASD+Tab 搜敌，自动接受再起并在结算后等待下一场匹配"
+msgstr "Press Esc from main screen to enter Passion Battlefield, match and press Space to ready; after countdown, move with W+Tab, hold E when locked on, wander with WASD+Tab when unlocked, accept revives, and auto-requeue."
+
+msgid "目标场数"
+msgstr "Target Matches"
+
+msgid "完成指定场数后自动停止；设为 0 表示持续挂机直到手动停止"
+msgstr "Stop automatically after completing this many matches; set to 0 for continuous farming until manually stopped."
+
+msgid "自动攻击按键"
+msgstr "Auto Attack Key"
+
+msgid "锁定敌人后持续按住的自动攻击键位，默认 e（请与游戏内一键连招快捷键一致）"
+msgstr "Key held continuously while an enemy target is locked, default e (match your in-game combo hotkey)."
+
+msgid "Tab 寻敌间隔（秒）"
+msgstr "Tab Target Interval (s)"
+
+msgid "未锁定目标时点按 Tab 切目标的时间间隔（秒），默认 0.5"
+msgstr "Interval in seconds between Tab presses while searching for an enemy target (default 0.5)."
+
+msgid "匹配等待上限（秒）"
+msgstr "Match Queue Timeout (s)"
+
+msgid "单次排队匹配或等待下一场匹配的最长等待秒数"
+msgstr "Maximum wait time in seconds for queuing or entering the next match."
+
+msgid "单场战斗上限（秒）"
+msgstr "Battle Timeout (s)"
+
+msgid "单场激情战场最长战斗时间上限（秒）"
+msgstr "Maximum battle duration in seconds per match."

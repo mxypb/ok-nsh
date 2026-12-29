@@ -493,6 +493,7 @@ class WorldChatTask(BaseTask):
             release_inputs=self._release_ctrl,
             recent_events=recent,
             run_dir=getattr(self, "_run_dir", None),
+            force_consult_first=True,
         )
 
     def _wait_remaining_interval_before_resume(self, settings):

@@ -609,16 +609,41 @@ class DailyActivitiesFlow:
 
     def _wait(self, state: str, predicate: Callable[[ActivityObservation], bool],
               *, timeout: float | None = None, detail: str | None = None) -> ActivityObservation:
-        deadline = self.backend.now() + (self.settings.state_timeout if timeout is None else timeout)
+        effective_timeout = self.settings.state_timeout if timeout is None else timeout
+        deadline = self.backend.now() + effective_timeout
+        clear_after = min(4.0, effective_timeout * 0.4)
+        stagnant_since: float | None = None
+        last_clear_at: float | None = None
+        clear_attempts = 0
+        clear_fn = getattr(self.backend, "clear_activity_obstruction", None)
         while True:
             self._check()
-            if self.backend.now() > deadline:
+            now = self.backend.now()
+            if now > deadline:
                 raise DailyActivityError(state, detail or "等待目标页面或控件超时")
             obs = self.backend.observe_activity()
             self._check()
-            if self.backend.now() <= deadline and predicate(obs):
+            now = self.backend.now()
+            if now <= deadline and predicate(obs):
                 return obs
-            remaining = deadline - self.backend.now()
+            if obs.page == "flying":
+                stagnant_since = None
+            elif stagnant_since is None:
+                stagnant_since = now
+            if (
+                callable(clear_fn)
+                and clear_attempts < 2
+                and stagnant_since is not None
+                and now < deadline
+                and (now - stagnant_since) >= clear_after
+                and (last_clear_at is None or (now - last_clear_at) >= 3.0)
+            ):
+                clear_attempts += 1
+                last_clear_at = now
+                if clear_fn(state, obs):
+                    stagnant_since = None
+                    continue
+            remaining = deadline - now
             if remaining <= 0:
                 raise DailyActivityError(state, detail or f"等待目标页面或控件超时，当前页面：{obs.page}")
             self._sleep(min(self.settings.poll_interval, remaining))

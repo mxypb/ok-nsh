@@ -12,7 +12,9 @@
    - 自动识别当前界面接续日课、保留并领取已完成卡片奖励、自动筛选目标日课并完成朋友圈/好感度/派对/小镇等日常及周课领奖。
 3. **八荒会战自动攻击辎重车**（`src/automation/cart_task.py` · `NshmCartTask`）
    - Tab 搜索并识别顶部目标血条的「辎重车」，自动长按攻击并监控战场金戈点，达标后自动停止。
-4. **世界频道自动发言**（`src/world_chat/world_chat_task.py` · `WorldChatTask`）
+4. **自动激情战场**（`src/automation/battlefield_task.py` · `NshmBattlefieldTask`）
+   - 自动进入竞技激情战场匹配并空格就位；开战倒计时结束后 W+Tab 寻敌，锁定敌人后松开移动并持续按住 E，失锁后 WASD+Tab 搜敌，自动接受再起并在结算后等待下一场匹配。
+5. **世界频道自动发言**（`src/world_chat/world_chat_task.py` · `WorldChatTask`）
    - 自动切换并确认世界频道，借助安全剪贴板桥粘贴并核对文本，支持有限次数或持续按间隔发送，失焦/离开聊天立即停止并恢复剪贴板。
 
 ## 目录结构

@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "reference_size": [
+    2560,
+    1440
+  ],
+  "features": {
+    "arena_button": {
+      "file": "arena_button.png",
+      "scale": 1.0,
+      "roi": [
+        0.73,
+        0.46,
+        0.88,
+        0.67
+      ],
+      "threshold": 0.84,
+      "text": "^竞技$"
+    },
+    "passion_card_footer": {
+      "file": "passion_card_footer.png",
+      "scale": 1.0,
+      "roi": [
+        0.33,
+        0.56,
+        0.58,
+        0.86
+      ],
+      "threshold": 0.82,
+      "text": "激情战场|多人激战"
+    },
+    "match_button": {
+      "file": "match_button.png",
+      "scale": 1.28,
+      "roi": [
+        0.71,
+        0.84,
+        0.99,
+        0.98
+      ],
+      "threshold": 0.92,
+      "text": "^匹配$"
+    },
+    "ready_accept": {
+      "file": "ready_accept.png",
+      "scale": 1.28,
+      "roi": [
+        0.73,
+        0.7,
+        0.88,
+        0.91
+      ],
+      "threshold": 0.82,
+      "text": "^就位$"
+    },
+    "countdown_title": {
+      "file": "countdown_title.png",
+      "scale": 1.0,
+      "roi": [
+        0.38,
+        0.0,
+        0.62,
+        0.08
+      ],
+      "threshold": 0.8,
+      "text": "开战倒计时"
+    },
+    "target_bar_cancel": {
+      "file": "target_bar_cancel.png",
+      "scale": 1.0,
+      "roi": [
+        0.54,
+        0.075,
+        0.64,
+        0.145
+      ],
+      "threshold": 0.66
+    },
+    "target_bar_left": {
+      "file": "target_bar_left.png",
+      "scale": 1.0,
+      "roi": [
+        0.38,
+        0.075,
+        0.48,
+        0.145
+      ],
+      "threshold": 0.74
+    },
+    "target_bar_right": {
+      "file": "target_bar_right.png",
+      "scale": 1.0,
+      "roi": [
+        0.53,
+        0.075,
+        0.64,
+        0.145
+      ],
+      "threshold": 0.7
+    },
+    "matching_badge": {
+      "file": "matching_badge.png",
+      "scale": 1.28,
+      "roi": [
+        0.7,
+        0.86,
+        0.92,
+        0.98
+      ],
+      "threshold": 0.82,
+      "text": "匹配中"
+    },
+    "lobby_matching_cancel": {
+      "file": "lobby_matching_cancel.png",
+      "scale": 1.28,
+      "roi": [
+        0.86,
+        0.85,
+        0.995,
+        0.98
+      ],
+      "threshold": 0.8,
+      "text": "^取消$"
+    }
+  }
+}

@@ -83,6 +83,7 @@ class AppConfigTests(unittest.TestCase):
             ("src.automation.task_adapter", "NshmFarmTask"),
             ("src.automation.daily_task", "NshmDailyTask"),
             ("src.automation.cart_task", "NshmCartTask"),
+            ("src.automation.battlefield_task", "NshmBattlefieldTask"),
             ("src.world_chat.world_chat_task", "WorldChatTask"),
         ):
             self.assertIn(expected, registered)
@@ -1820,6 +1821,123 @@ class ImBindTabTests(unittest.TestCase):
             tab.close()
             tab.deleteLater()
             self._app.processEvents()
+
+
+class DailyInlineObstructionRecoveryTests(unittest.TestCase):
+    def test_daily_activity_wait_clears_midtask_obstruction_without_waiting_full_timeout(self):
+        from src.automation.daily_activities import (
+            ActivityObservation,
+            DailyActivitiesFlow,
+            DailyActivitiesSettings,
+        )
+        from src.automation.farm_flow import Target
+
+        clock = [0.0]
+        cleared = []
+        observations = [
+            ActivityObservation("unknown", {}),
+            ActivityObservation("unknown", {}),
+            ActivityObservation("unknown", {}),
+            ActivityObservation("moments", {"moments_like": Target(10, 10, 20, 20)}, liked=False),
+        ]
+        idx = [0]
+
+        class _Backend:
+            def observe_activity(self):
+                i = min(idx[0], len(observations) - 1)
+                idx[0] += 1
+                return observations[i]
+
+            def click_activity(self, key):
+                pass
+
+            def press_key(self, key):
+                pass
+
+            def sleep(self, seconds):
+                clock[0] += seconds
+
+            def now(self):
+                return clock[0]
+
+            def stopped(self):
+                return False
+
+            def status(self, label, completed):
+                pass
+
+            def clear_activity_obstruction(self, state, obs):
+                cleared.append((state, obs.page))
+                return True
+
+        flow = DailyActivitiesFlow(
+            _Backend(),
+            DailyActivitiesSettings(state_timeout=15.0, poll_interval=2.0),
+        )
+        obs = flow._wait("moments_like_state", lambda o: o.page == "moments" and o.liked is not None)
+        self.assertEqual(obs.page, "moments")
+        self.assertEqual(cleared, [("moments_like_state", "unknown")])
+        self.assertLess(clock[0], 10.0)
+
+    def test_daily_claim_slot_clears_unknown_popup_before_confirming(self):
+        from src.automation.daily_flow import DailyFlow, DailyObservation, DailySettings
+
+        clock = [0.0]
+        clears = [0]
+        seq = [
+            DailyObservation("daily", ("朋友圈", "好感度", "拍照", "小镇", "扮演派对"), frozenset({0}), frozenset({0})),
+            DailyObservation("unknown"),
+            DailyObservation("daily", ("朋友圈", "好感度", "拍照", "小镇", "扮演派对"), frozenset({0}), frozenset()),
+        ]
+        pos = [0]
+
+        class _ClaimBackend:
+            def observe(self):
+                res = seq[min(pos[0], len(seq) - 1)]
+                pos[0] += 1
+                return res
+
+            def observe_full(self):
+                return self.observe()
+
+            def press_f1(self):
+                pass
+
+            def click_daily_icon(self):
+                pass
+
+            def refresh(self, slot):
+                return True
+
+            def claim_slot(self, slot):
+                return True
+
+            def dismiss_claim_reward(self):
+                return False
+
+            def clear_obstruction(self):
+                clears[0] += 1
+                return True
+
+            def sleep(self, seconds):
+                clock[0] += seconds
+
+            def now(self):
+                return clock[0]
+
+            def stopped(self):
+                return False
+
+            def status(self, label, completed):
+                pass
+
+        flow = DailyFlow(_ClaimBackend(), DailySettings(claim_timeout=8.0, poll_interval=0.25))
+        flow._deadline = float("inf")
+        initial = flow.backend.observe()
+        after = flow._claim_slot(0)
+        self.assertEqual(clears[0], 1)
+        self.assertNotIn(0, after.claimable_slots)
+        self.assertEqual(initial.page, "daily")
 
 
 if __name__ == "__main__":

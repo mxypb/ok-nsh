@@ -1418,6 +1418,99 @@ class TestAiRecoveryConnectionProbe(unittest.TestCase):
             self.assertNotIn(secret, line)
             self.assertNotIn(query_token, line)
 
+    def test_force_consult_first_bypasses_initial_verify_and_tracks_frame_change_in_history(self):
+        prompts_seen = []
+        frame_a = np.zeros((360, 640, 3), dtype=np.uint8)
+        frame_a[:, :, 1] = 80
+        frame_b = frame_a.copy()
+        frame_b[40:180, 120:420, 2] = 220
+
+        current_frame = [frame_a]
+        clicks = []
+        responses = [
+            _FakeResponse(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "action": "click",
+                                        "x": 0.25,
+                                        "y": 0.25,
+                                        "risk_level": "safe",
+                                        "diagnosis": "活动推广弹窗",
+                                        "reason": "第一次尝试点空白处关闭",
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            ),
+            _FakeResponse(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "action": "click",
+                                        "x": 0.89,
+                                        "y": 0.14,
+                                        "risk_level": "safe",
+                                        "diagnosis": "活动推广弹窗仍在",
+                                        "reason": "改点右上角关闭按钮",
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            ),
+        ]
+
+        def fake_post(_url, json=None, **_kw):
+            prompts_seen.append(json["messages"][1]["content"][0]["text"])
+            return responses[len(prompts_seen) - 1]
+
+        def do_click(x, y):
+            clicks.append((x, y))
+            if len(clicks) == 2:
+                current_frame[0] = frame_b
+
+        healer = AiFaultHealer(
+            api_url="https://api.example.com/v1",
+            api_key="sk-test",
+            model="gpt-4o",
+            max_steps=4,
+            settle_delay_sec=0.0,
+            http_post=fake_post,
+        )
+        # Background corner anchor returns True even while popup is centered;
+        # force_consult_first=True ensures AI is still consulted and step-1
+        # unchanged frame continues to step-2 self-correction.
+        res = healer.heal(
+            task_name="青崖书自动每日任务",
+            expected_state="青崖书面板无弹窗",
+            capture_frame=lambda: current_frame[0],
+            execute_click=do_click,
+            execute_key=lambda _k: None,
+            refocus_game=lambda: None,
+            verify_resumable=lambda _f: True,
+            check_cancelled=lambda: False,
+            wait_fn=lambda _s: None,
+            force_consult_first=True,
+        )
+        self.assertTrue(res.recovered)
+        self.assertEqual(res.steps_taken, 2)
+        self.assertEqual(res.model_calls, 2)
+        self.assertEqual(clicks, [(0.25, 0.25), (0.89, 0.14)])
+        self.assertIn('"frame_changed": false', prompts_seen[1])
+        self.assertIn('"x": 0.25', prompts_seen[1])
+
 
 if __name__ == "__main__":
     unittest.main()

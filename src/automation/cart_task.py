@@ -376,6 +376,7 @@ class OkCartBackend:
             release_inputs=self.release_attack,
             recent_events=recent,
             run_dir=getattr(self.task, "_run_dir", None),
+            force_consult_first=True,
         )
 
     def _check(self):

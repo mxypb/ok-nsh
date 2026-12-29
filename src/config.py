@@ -128,7 +128,7 @@ config = {
     },
     'about': """
     <p><strong>ok-nsh</strong> 是基于 ok-script 框架构建的《逆水寒手游》桌面版专用自动化程序。</p>
-    <p>内置任务：千蛊迷阵自动刷副本、青崖书自动每日任务、八荒会战自动攻击辎重车、世界频道自动发言。</p>
+    <p>内置任务：千蛊迷阵自动刷副本、青崖书自动每日任务、八荒会战自动攻击辎重车、自动激情战场、世界频道自动发言。</p>
     <p style="color:#c93b2b;"><strong>提示：</strong>本工具仅供个人学习与自动化研究使用，请在了解相关风险后再使用。</p>
     """,
     'version': version,
@@ -144,6 +144,7 @@ config = {
         ['src.automation.task_adapter', 'NshmFarmTask'],
         ['src.automation.daily_task', 'NshmDailyTask'],
         ['src.automation.cart_task', 'NshmCartTask'],
+        ['src.automation.battlefield_task', 'NshmBattlefieldTask'],
         ['src.world_chat.world_chat_task', 'WorldChatTask'],
         ['ok', 'DiagnosisTask'],
     ],

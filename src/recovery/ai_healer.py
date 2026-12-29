@@ -12,6 +12,8 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
+import cv2
+import numpy as np
 import requests
 
 from ok.util.logger import Logger
@@ -48,18 +50,30 @@ _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IG
 _SYSTEM_PROMPT = (
     "你是《逆水寒手游》桌面版自动化脚本的安全故障恢复助手。"
     "你只能根据当前游戏截图、任务目标与预期可恢复状态，输出唯一一个严格合法的 JSON 对象，禁止输出任何多余解释文本。\n"
+    "截图四周边缘带有 0.1~0.9 归一化坐标刻度标尺（x 从左到右 0.0~1.0，y 从上到下 0.0~1.0），"
+    "可用于精准定位关闭按钮；若关闭按钮非常贴近屏幕边缘，请将坐标夹紧到 [0.02, 0.98] 内侧点击按钮可见区域。\n"
     "允许的动作白名单（action）：\n"
-    '1. "click": 点击安全关闭/确认按钮，必须提供归一化坐标 x、y（0.02 <= x <= 0.98, 0.02 <= y <= 0.98）。\n'
+    '1. "click": 点击安全关闭/拒绝/跳过/确认按钮，必须提供归一化坐标 x、y（0.02 <= x <= 0.98, 0.02 <= y <= 0.98）。\n'
     '2. "press_key": 按下安全按键，key 仅允许 "esc"、"enter"、"space"、"tab"、"f1"。\n'
     '3. "wait": 短暂等待动画或加载完成，seconds 必须满足 0 < seconds <= 5。\n'
     '4. "refocus_game": 请求重新聚焦游戏窗口。\n'
     '5. "ready_to_resume": 画面已回到任务预期可继续状态，交由程序原生视觉模块复核。\n'
-    '6. "abort": 遇到充值、消费、删除、分解、聊天发送、账号安全、验证码或无法判断的高风险画面，立即中止。\n'
+    '6. "abort": 仅当遇到必须输入账号密码/验证码、或无法关闭且唯一动作会直接触发实际充值扣费/分解/丢弃/解散队伍/发送聊天时才中止。\n'
+    "常见可安全处理场景（请积极关闭或退出，不要误判 abort）：\n"
+    "- 活动公告、版本更新、新外观/礼包/战令/月卡/商城促销推广弹窗：严禁 abort！请优先点击弹窗右上角/外侧的关闭按钮 `×`/`X`、点击「暂不」「取消」「拒绝」「下次再说」「知道了」「跳过」「返回」，或点击底部「点击空白处关闭」/安全空白区域（如 x=0.50, y=0.90 或 x=0.12, y=0.50），或按 `esc`。\n"
+    "- 组队/帮会/副本/好友/切磋/传功/家园等临时邀请弹窗：点击「拒绝」「取消」「暂不」「忽略」或关闭 `×`。\n"
+    "- 奖励获得、升级、段位提升、成就解锁、奇遇/秘境结算浮层：点击「点击空白处关闭」「确定」「知道了」或安全空白处，或按 `esc`。\n"
+    "- 新手引导、玩法教学蒙层、剧情对话/动画提示：点击「跳过」「关闭」「知道了」或安全空白处，或按 `esc`/`space`。\n"
+    "- 误触打开的无关全屏/半屏界面（展开菜单、背包、设置、邮件、外观、地图、活动总览、技能说明浮层、聊天窗等）：优先按 `esc` 或点击右上角 `×`/左上角返回箭头退出。\n"
+    "- 非消费类的普通系统提示/断线重连提示（如「知道了」「确定」「重新连接」）：确认不会扣费或删除资产后点击对应按钮。\n"
+    "- 过场黑屏/读条加载画面：返回 `wait` 等待加载完成。\n"
+    "防原地重复点空策略：若历史记录显示上一步 `frame_changed=false`（画面未变化），"
+    "禁止再次点击相同或相近坐标！请改点其他候选关闭位置（如右上角 `×`、右下/底部空白处、弹窗外暗色遮罩区域）或改用 `press_key: \"esc\"` / `\"space\"`。\n"
     "JSON 字段规范：\n"
     '{"action": "...", "risk_level": "safe|caution|high_risk", "reason": "简短中文原因", '
     '"diagnosis": "当前画面判断", "x": 0.5, "y": 0.5, "key": "esc", "seconds": 1.0}\n'
-    "安全红线：绝对禁止点击充值、商城购买、消耗元宝/铜钱、丢弃/分解装备、退出登录、解散队伍或聊天发送按钮；"
-    '遇到任何疑似高风险界面必须返回 {"action": "abort", "risk_level": "high_risk", "reason": "..."}。'
+    "安全红线：绝对禁止点击充值支付、购买确认、消耗元宝/绑玉/铜钱、丢弃/分解装备、退出登录、解散队伍或聊天发送按钮；"
+    '遇到无法安全关闭且唯一动作会触发上述高风险行为，或遇到验证码/账号安全验证时，返回 {"action": "abort", "risk_level": "high_risk", "reason": "..."}。'
 )
 
 
@@ -97,6 +111,73 @@ class AiRecoveryResult:
 
 _CHAT_COMPLETIONS_OPTIONAL_KEYS = ("temperature", "max_tokens", "response_format")
 _RESPONSES_OPTIONAL_KEYS = ("max_output_tokens",)
+_FRAME_CHANGE_THRESHOLD = 1.5
+
+
+def _compute_frame_diff(prev_frame: Any, next_frame: Any) -> float | None:
+    """Compute lightweight mean absolute grayscale diff (0..255) on downsampled frames."""
+    try:
+        if (
+            not isinstance(prev_frame, np.ndarray)
+            or not isinstance(next_frame, np.ndarray)
+            or prev_frame.size == 0
+            or next_frame.size == 0
+        ):
+            return None
+        p_gray = (
+            cv2.cvtColor(prev_frame, cv2.COLOR_BGRA2GRAY if prev_frame.shape[2] == 4 else cv2.COLOR_BGR2GRAY)
+            if prev_frame.ndim == 3 and prev_frame.shape[2] in (3, 4)
+            else prev_frame
+        )
+        n_gray = (
+            cv2.cvtColor(next_frame, cv2.COLOR_BGRA2GRAY if next_frame.shape[2] == 4 else cv2.COLOR_BGR2GRAY)
+            if next_frame.ndim == 3 and next_frame.shape[2] in (3, 4)
+            else next_frame
+        )
+        if p_gray.ndim != 2 or n_gray.ndim != 2:
+            return None
+        p_small = cv2.resize(p_gray, (160, 90), interpolation=cv2.INTER_AREA)
+        n_small = cv2.resize(n_gray, (160, 90), interpolation=cv2.INTER_AREA)
+        return float(np.abs(p_small.astype(np.float32) - n_small.astype(np.float32)).mean())
+    except Exception:
+        return None
+
+
+def _encode_ai_frame(frame: Any) -> str | None:
+    """Encode frame for multimodal AI with crisp 1600px max_side and subtle edge ruler ticks."""
+    try:
+        if (
+            isinstance(frame, np.ndarray)
+            and frame.ndim == 3
+            and frame.shape[2] in (3, 4)
+            and frame.shape[0] >= 360
+            and frame.shape[1] >= 640
+        ):
+            annotated = frame[:, :, :3].copy()
+            h, w = annotated.shape[:2]
+            overlay = annotated.copy()
+            tick_len = max(8, round(min(w, h) * 0.012))
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            font_scale = max(0.38, min(0.65, h / 1800.0))
+            thickness = 1
+            for idx in range(1, 10):
+                ratio = idx / 10.0
+                label = f".{idx}"
+                tx = int(round(w * ratio))
+                ty = int(round(h * ratio))
+                cv2.line(overlay, (tx, 0), (tx, tick_len), (0, 255, 255), 1)
+                cv2.line(overlay, (tx, h - 1), (tx, h - 1 - tick_len), (0, 255, 255), 1)
+                cv2.putText(overlay, label, (max(2, tx - 10), tick_len + 13), font, font_scale, (0, 0, 0), thickness + 2)
+                cv2.putText(overlay, label, (max(2, tx - 10), tick_len + 13), font, font_scale, (0, 255, 255), thickness)
+                cv2.line(overlay, (0, ty), (tick_len, ty), (0, 255, 255), 1)
+                cv2.line(overlay, (w - 1, ty), (w - 1 - tick_len, ty), (0, 255, 255), 1)
+                cv2.putText(overlay, label, (tick_len + 3, min(h - 4, ty + 4)), font, font_scale, (0, 0, 0), thickness + 2)
+                cv2.putText(overlay, label, (tick_len + 3, min(h - 4, ty + 4)), font, font_scale, (0, 255, 255), thickness)
+            cv2.addWeighted(overlay, 0.72, annotated, 0.28, 0.0, annotated)
+            return encode_frame_jpeg_base64(annotated, max_side=1600, quality=85)
+    except Exception:
+        pass
+    return encode_frame_jpeg_base64(frame, max_side=1600, quality=85)
 
 
 def _redact_secret(text: str, *secrets: str) -> str:
@@ -575,7 +656,7 @@ class AiFaultHealer:
         timeout_sec: float = 20.0,
         settle_delay_sec: float = 0.5,
         http_post: Callable[..., Any] = requests.post,
-        frame_encoder: Callable[..., str | None] = encode_frame_jpeg_base64,
+        frame_encoder: Callable[..., str | None] = _encode_ai_frame,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._api_url = str(api_url or "").strip()
@@ -724,6 +805,7 @@ class AiFaultHealer:
         is_human_intervening: Callable[[], bool] | None = None,
         on_automation_input: Callable[[], Any] | None = None,
         on_ai_start: Callable[[], Any] | None = None,
+        force_consult_first: bool = False,
     ) -> AiRecoveryResult:
         """Run bounded multimodal visual recovery loop with independent task verification."""
         sleep_fn = wait_fn or time.sleep
@@ -773,7 +855,7 @@ class AiFaultHealer:
                 audit_dir=audit_dir_str,
             )
 
-        if bool(verify_resumable(frame)):
+        if not force_consult_first and bool(verify_resumable(frame)):
             return AiRecoveryResult(
                 recovered=True,
                 reason="当前画面已满足原任务恢复条件，无需 AI 介入",
@@ -973,19 +1055,45 @@ class AiFaultHealer:
                     )
 
             next_frame = capture_frame()
+            diff_score = _compute_frame_diff(frame, next_frame) if next_frame is not None else None
+            frame_changed = diff_score is None or diff_score >= _FRAME_CHANGE_THRESHOLD
             verified = bool(next_frame is not None and verify_resumable(next_frame))
+            if (
+                force_consult_first
+                and step == 1
+                and verified
+                and not frame_changed
+                and action.action not in ("ready_to_resume", "wait")
+            ):
+                # Do not short-circuit if the very first click/press missed and left the frame unchanged
+                # while background corner anchors still trigger verify_resumable.
+                verified = False
+                logger.info("AI 首步操作后画面未变化，跳过伪恢复并继续排查遮挡")
+
+            audit_record["diff_score"] = round(diff_score, 3) if diff_score is not None else None
+            audit_record["frame_changed"] = frame_changed
             audit_record["verified_resumable"] = verified
             audit_record["status"] = "recovered" if verified else "executed_pending_verify"
             self._write_audit_artifacts(audit_dir, session_id, step, image_b64, audit_record)
 
-            history.append(
-                {
-                    "step": step,
-                    "action": action.action,
-                    "reason": action.reason,
-                    "verified_resumable": verified,
-                }
-            )
+            hist_entry: dict[str, Any] = {
+                "step": step,
+                "action": action.action,
+                "diagnosis": action.diagnosis,
+                "reason": action.reason,
+                "frame_changed": frame_changed,
+                "verified_resumable": verified,
+            }
+            if action.x is not None and action.y is not None:
+                hist_entry["x"] = round(action.x, 4)
+                hist_entry["y"] = round(action.y, 4)
+            if action.key is not None:
+                hist_entry["key"] = action.key
+            if action.seconds is not None:
+                hist_entry["seconds"] = action.seconds
+            if diff_score is not None:
+                hist_entry["diff_score"] = round(diff_score, 2)
+            history.append(hist_entry)
 
             if verified:
                 return AiRecoveryResult(

@@ -310,6 +310,7 @@ class SmartRecoveryManager:
                     release_inputs=None,
                     recent_events=recent_events,
                     run_dir=run_dir,
+                    force_consult_first=True,
                 )
 
             return RecoveryOutcome(
@@ -405,6 +406,7 @@ class SmartRecoveryManager:
         recent_events: list[str] | None = None,
         run_dir: str | Path | None = None,
         is_manual_stop: bool = False,
+        force_consult_first: bool = False,
     ) -> RecoveryOutcome:
         """Handle unknown in-game popups or screen obstructions via bounded L2 multimodal AI."""
         if release_inputs is not None:
@@ -504,6 +506,15 @@ class SmartRecoveryManager:
             accepts_on_ai_start = False
         if accepts_on_ai_start:
             heal_kwargs["on_ai_start"] = _mark_ai_started
+        try:
+            sig = inspect.signature(healer.heal)
+            accepts_force_consult = "force_consult_first" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_force_consult = False
+        if accepts_force_consult:
+            heal_kwargs["force_consult_first"] = bool(force_consult_first)
 
         ai_result = healer.heal(**heal_kwargs)
 
